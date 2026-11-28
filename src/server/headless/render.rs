@@ -8,6 +8,27 @@ impl HeadlessServer {
             .insert(pane_id, now + INTERACTIVE_RENDER_WINDOW);
     }
 
+    /// Panes (including the popup) whose attached terminal is `terminal_id`.
+    pub(super) fn panes_showing_terminal(
+        &self,
+        terminal_id: &str,
+    ) -> Vec<crate::layout::PaneId> {
+        let mut pane_ids = Vec::new();
+        for workspace in &self.app.state.workspaces {
+            for tab in &workspace.tabs {
+                pane_ids.extend(tab.panes.iter().filter_map(|(&pane_id, pane)| {
+                    (pane.attached_terminal_id.as_str() == terminal_id).then_some(pane_id)
+                }));
+            }
+        }
+        if let Some(popup) = &self.app.state.popup_pane {
+            if popup.terminal_id.as_str() == terminal_id {
+                pane_ids.push(popup.pane_id);
+            }
+        }
+        pane_ids
+    }
+
     pub(super) fn can_render_interactive(&self, now: Instant) -> bool {
         if self.interactive_render_budget.is_some_and(|(epoch, used)| {
             now.duration_since(epoch) < crate::app::MIN_RENDER_INTERVAL

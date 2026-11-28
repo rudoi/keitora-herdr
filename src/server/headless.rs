@@ -2097,12 +2097,26 @@ impl HeadlessServer {
                 else {
                     return false;
                 };
+                let perf = crate::perf_flags::get();
+                let interactive_target = perf.interactive.then(|| terminal_id.clone());
+                let mut scroll_changed = false;
                 if let Some(runtime) = self.runtime_for_terminal_id_string(terminal_id) {
+                    let scroll_before = perf.input_render.then(|| runtime.scroll_metrics());
                     if let Err(err) = apply_terminal_attach_input(runtime, data) {
                         warn!(client_id, terminal_id = %terminal_id, err = %err);
                     }
+                    scroll_changed =
+                        scroll_before.is_some_and(|before| runtime.scroll_metrics() != before);
                 }
-                true
+                if let Some(terminal_id) = interactive_target {
+                    let now = Instant::now();
+                    for pane_id in self.panes_showing_terminal(&terminal_id) {
+                        self.note_interactive_input(pane_id, now);
+                    }
+                }
+                // Stock behavior forces a full render for every keystroke; with the
+                // flag set, only a scroll reset needs one (PTY output requests its own).
+                !perf.input_render || scroll_changed
             }
             ServerEvent::ClientPasteRejected {
                 client_id,
