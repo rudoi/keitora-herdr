@@ -9,10 +9,7 @@ impl HeadlessServer {
     }
 
     /// Panes (including the popup) whose attached terminal is `terminal_id`.
-    pub(super) fn panes_showing_terminal(
-        &self,
-        terminal_id: &str,
-    ) -> Vec<crate::layout::PaneId> {
+    pub(super) fn panes_showing_terminal(&self, terminal_id: &str) -> Vec<crate::layout::PaneId> {
         let mut pane_ids = Vec::new();
         for workspace in &self.app.state.workspaces {
             for tab in &workspace.tabs {
@@ -884,8 +881,14 @@ impl HeadlessServer {
             let Some(mut prepared) = prepared else {
                 client.clear_deferred_render();
                 crate::render_prof::event("full_render.skip_identical");
+                crate::perf_flags::trace(
+                    "render",
+                    crate::perf_flags::TraceId::Client(client_id),
+                    1,
+                );
                 continue;
             };
+            crate::perf_flags::trace("render", crate::perf_flags::TraceId::Client(client_id), 0);
             let max = if has_graphics {
                 graphics_frame_limit
             } else {
@@ -981,6 +984,7 @@ impl HeadlessServer {
                 };
                 serialized.extend_from_slice(&file_frame);
             }
+            let serialized_len = serialized.len() as u64;
             let send = if native_upload.is_some() || self.native_graphics.is_pending(client_id) {
                 writer.render.send_ordered(serialized)
             } else {
@@ -999,6 +1003,11 @@ impl HeadlessServer {
                         client.shell_graphics_delivery = delivery;
                     }
                     client.render_state.commit_sent_frame(prepared);
+                    crate::perf_flags::trace(
+                        "frame_queued",
+                        crate::perf_flags::TraceId::Client(client_id),
+                        serialized_len,
+                    );
                     if shell_graphics_pending || shell_assets_deferred {
                         client.defer_full_render();
                     } else {

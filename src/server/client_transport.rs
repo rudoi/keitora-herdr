@@ -960,7 +960,13 @@ fn client_writer_loop(
             ClientWriteItem::Render(data) => {
                 let _ =
                     server_event_tx.blocking_send(ServerEvent::ClientWriterDrained { client_id });
-                write_framed_bytes(&mut stream, &data)
+                let written = write_framed_bytes(&mut stream, &data);
+                crate::perf_flags::trace(
+                    "frame_written",
+                    crate::perf_flags::TraceId::Client(client_id),
+                    data.len() as u64,
+                );
+                written
             }
         };
         if !written {
@@ -1066,6 +1072,11 @@ fn client_read_loop_with_endpoint_controls(
                         break;
                     }
                 } else {
+                    crate::perf_flags::trace(
+                        "input_read",
+                        crate::perf_flags::TraceId::Client(client_id),
+                        data.len() as u64,
+                    );
                     ServerEvent::ClientInput { client_id, data }
                 }
             }

@@ -2098,6 +2098,11 @@ impl HeadlessServer {
                     return false;
                 };
                 let perf = crate::perf_flags::get();
+                crate::perf_flags::trace(
+                    "input",
+                    crate::perf_flags::TraceId::Terminal(terminal_id),
+                    data.len() as u64,
+                );
                 let interactive_target = perf.interactive.then(|| terminal_id.clone());
                 let mut scroll_changed = false;
                 if let Some(runtime) = self.runtime_for_terminal_id_string(terminal_id) {

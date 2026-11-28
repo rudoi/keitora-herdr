@@ -227,7 +227,7 @@ mod windows {
             }));
 
             crate::thread_spawn::spawn_named("herdr-pty-writer", move || {
-                run_writer(&mut writer, write_rx);
+                run_writer(&mut writer, write_rx, pane_id);
                 debug!(pane_id, "windows pty writer thread exiting");
             })?;
 
@@ -249,6 +249,11 @@ mod windows {
                         match reader.read(&mut buf) {
                             Ok(0) => break,
                             Ok(n) => {
+                                crate::perf_flags::trace(
+                                    "pty_read",
+                                    crate::perf_flags::TraceId::Pane(pane_id),
+                                    n as u64,
+                                );
                                 let _order = response_order
                                     .lock()
                                     .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -310,10 +315,22 @@ mod windows {
         }
     }
 
-    fn run_writer(writer: &mut impl Write, write_rx: std_mpsc::Receiver<PtyIoWriteCommand>) {
+    fn run_writer(
+        writer: &mut impl Write,
+        write_rx: std_mpsc::Receiver<PtyIoWriteCommand>,
+        pane_id: u32,
+    ) {
         for command in write_rx {
             let result = match command {
-                PtyIoWriteCommand::Write(bytes) => write_and_flush(writer, &bytes),
+                PtyIoWriteCommand::Write(bytes) => {
+                    let result = write_and_flush(writer, &bytes);
+                    crate::perf_flags::trace(
+                        "pty_write",
+                        crate::perf_flags::TraceId::Pane(pane_id),
+                        bytes.len() as u64,
+                    );
+                    result
+                }
                 PtyIoWriteCommand::SubmissionPart {
                     bytes,
                     deadline,
@@ -541,7 +558,7 @@ mod windows {
                 )))
                 .unwrap();
             let writer_thread = std::thread::spawn(move || {
-                run_writer(&mut writer, write_rx);
+                run_writer(&mut writer, write_rx, 0);
                 writer
             });
             let input_write_tx = write_tx.clone();
@@ -637,7 +654,7 @@ mod windows {
                 .unwrap();
 
             let writer_thread = std::thread::spawn(move || {
-                run_writer(&mut writer, write_rx);
+                run_writer(&mut writer, write_rx, 0);
                 writer
             });
             let input_write_tx = write_tx.clone();
@@ -799,7 +816,7 @@ mod windows {
                     let (writer_tx, writer_rx) = std_mpsc::channel();
                     writer_tx.send(command).unwrap();
                     drop(writer_tx);
-                    run_writer(&mut writer, writer_rx);
+                    run_writer(&mut writer, writer_rx, 0);
                 }
                 shutdown_done_rx
                     .recv_timeout(Duration::from_secs(2))
