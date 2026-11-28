@@ -552,6 +552,112 @@ pub(crate) enum ServerEvent {
     ClientWriterDrained { client_id: u64 },
     /// Ctrl+C or external shutdown signal received.
     QuitSignal,
+    /// A byte stream client completed its handshake and asks to control `target`.
+    ClientStreamConnected {
+        client_id: u64,
+        target: String,
+        takeover: bool,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+        /// History window, already clamped to `STREAM_HISTORY_ROWS_MAX`.
+        history_rows: u16,
+        writer: ClientWriter,
+        input: StreamInputSlot,
+    },
+    /// A byte stream client needs a fresh snapshot.
+    StreamResync {
+        client_id: u64,
+        /// New history window, clamped; 0 keeps the current one.
+        history_rows: u16,
+    },
+    /// A byte stream client asked for the history rows above `before_row`.
+    StreamHistory {
+        client_id: u64,
+        before_row: u64,
+        rows: u16,
+    },
+}
+
+/// Receiver of a byte stream client's input once the client controls a pane.
+pub(crate) trait StreamInputSink: Send {
+    fn send(&self, data: Vec<u8>);
+}
+
+/// Slot through which a byte stream client's read loop hands input straight to
+/// its pane, bypassing the main loop. It is empty until the client is
+/// registered and again after it is removed or taken over; input that arrives
+/// while it is empty is dropped.
+#[derive(Clone, Default)]
+pub(crate) struct StreamInputSlot {
+    inner: Arc<Mutex<Option<Box<dyn StreamInputSink>>>>,
+}
+
+impl std::fmt::Debug for StreamInputSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamInputSlot")
+            .field("set", &self.lock().is_some())
+            .finish()
+    }
+}
+
+impl StreamInputSlot {
+    /// Routes later input to `sink`.
+    #[cfg_attr(not(test), allow(dead_code))] // filled once the pane writer handle exists
+    pub(crate) fn set(&self, sink: Box<dyn StreamInputSink>) {
+        *self.lock() = Some(sink);
+    }
+
+    /// Stops routing input. Once this returns, no further input reaches the
+    /// pane through this slot.
+    pub(crate) fn clear(&self) {
+        *self.lock() = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_set(&self) -> bool {
+        self.lock().is_some()
+    }
+
+    /// Delivers `data`; returns `false` if the slot was empty and it was dropped.
+    pub(crate) fn send(&self, data: Vec<u8>) -> bool {
+        match self.lock().as_ref() {
+            Some(sink) => {
+                sink.send(data);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn StreamInputSink>>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// What the first message of a connection asked for.
+enum HelloKind {
+    Terminal {
+        pixel_mouse: bool,
+    },
+    Shell {
+        pixel_mouse: bool,
+        direct_graphics: bool,
+        endpoint_keybindings: bool,
+        mouse_capture: bool,
+        surface_active: bool,
+        surface_reuse: bool,
+        surface_delta: bool,
+        surface_scroll: bool,
+    },
+    Stream {
+        target: String,
+        takeover: bool,
+        history_rows: u16,
+    },
 }
 
 /// Clamp client-reported terminal dimensions to a minimum viable size.
@@ -665,8 +771,9 @@ fn set_client_recv_timeout(
 
 /// Handles the client handshake on a blocking thread.
 ///
-/// Reads the `TerminalHello` or `ClientShellHello` message, validates the version,
-/// sends `Welcome`, and then enters a read loop forwarding messages to the server event channel.
+/// Reads the `TerminalHello`, `TerminalStreamHello` or endpoint hello message, validates the
+/// version, sends `Welcome`, and then enters a read loop forwarding messages to the server event
+/// channel.
 pub(crate) fn handle_client_handshake(
     mut stream: LocalStream,
     client_id: u64,
@@ -705,14 +812,7 @@ pub(crate) fn handle_client_handshake(
         }
     };
 
-    let (
-        client_cols,
-        client_rows,
-        cell_width_px,
-        cell_height_px,
-        terminal_pixel_mouse,
-        shell_options,
-    ) = match hello {
+    let (client_cols, client_rows, cell_width_px, cell_height_px, hello_kind) = match hello {
         ClientMessage::TerminalHello {
             version,
             cols,
@@ -733,7 +833,47 @@ pub(crate) fn handle_client_handshake(
                 return Ok(());
             }
             let (cols, rows) = clamp_terminal_size(cols, rows);
-            (cols, rows, cell_width_px, cell_height_px, pixel_mouse, None)
+            (
+                cols,
+                rows,
+                cell_width_px,
+                cell_height_px,
+                HelloKind::Terminal { pixel_mouse },
+            )
+        }
+        ClientMessage::TerminalStreamHello {
+            version,
+            target,
+            takeover,
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+            history_rows,
+        } => {
+            if let protocol::VersionCheck::Incompatible(reason) =
+                protocol::check_client_version(version)
+            {
+                let welcome = ServerMessage::Welcome {
+                    version: PROTOCOL_VERSION,
+                    encoding: RenderEncoding::ByteStream,
+                    error: Some(reason),
+                };
+                let _ = protocol::write_message(&mut stream, &welcome);
+                return Ok(());
+            }
+            let (cols, rows) = clamp_terminal_size(cols, rows);
+            (
+                cols,
+                rows,
+                cell_width_px,
+                cell_height_px,
+                HelloKind::Stream {
+                    target,
+                    takeover,
+                    history_rows: protocol::clamp_stream_history_rows(history_rows),
+                },
+            )
         }
         ClientMessage::EndpointControl { kind, data } if kind == ENDPOINT_HELLO_KIND => {
             let hello: EndpointClientHello = match serde_json::from_str(&data) {
@@ -777,17 +917,16 @@ pub(crate) fn handle_client_handshake(
                 hello.surface_size.rows,
                 hello.cell_width_px,
                 hello.cell_height_px,
-                false,
-                Some((
-                    hello.pixel_mouse,
-                    hello.direct_graphics,
-                    hello.endpoint_keybindings,
-                    hello.mouse_capture,
-                    hello.surface_active,
-                    hello.surface_reuse,
-                    hello.surface_delta,
-                    hello.surface_scroll,
-                )),
+                HelloKind::Shell {
+                    pixel_mouse: hello.pixel_mouse,
+                    direct_graphics: hello.direct_graphics,
+                    endpoint_keybindings: hello.endpoint_keybindings,
+                    mouse_capture: hello.mouse_capture,
+                    surface_active: hello.surface_active,
+                    surface_reuse: hello.surface_reuse,
+                    surface_delta: hello.surface_delta,
+                    surface_scroll: hello.surface_scroll,
+                },
             )
         }
         ClientMessage::ClientShellHello { .. } => {
@@ -822,12 +961,12 @@ pub(crate) fn handle_client_handshake(
 
     // Send the negotiated welcome. Endpoint compatibility is independent from
     // the same-install protocol used by direct terminal clients.
-    let render_encoding = if shell_options.is_some() {
-        RenderEncoding::SemanticFrame
-    } else {
-        RenderEncoding::TerminalAnsi
+    let render_encoding = match hello_kind {
+        HelloKind::Terminal { .. } => RenderEncoding::TerminalAnsi,
+        HelloKind::Shell { .. } => RenderEncoding::SemanticFrame,
+        HelloKind::Stream { .. } => RenderEncoding::ByteStream,
     };
-    let welcome = if shell_options.is_some() {
+    let welcome = if matches!(hello_kind, HelloKind::Shell { .. }) {
         let welcome = EndpointServerWelcome::compatible(
             crate::server::client_commands::supported_client_shell_method_names()
                 .iter()
@@ -874,19 +1013,20 @@ pub(crate) fn handle_client_handshake(
     }
 
     // Notify the main loop about the new client.
-    let endpoint_control_writer = shell_options.as_ref().map(|_| writer.control.clone());
-    let connected = if let Some((
-        pixel_mouse,
-        direct_graphics,
-        endpoint_keybindings,
-        mouse_capture,
-        surface_active,
-        surface_reuse,
-        surface_delta,
-        surface_scroll,
-    )) = shell_options
-    {
-        ServerEvent::ClientShellConnected {
+    let endpoint_control_writer =
+        matches!(hello_kind, HelloKind::Shell { .. }).then(|| writer.control.clone());
+    let mut stream_input = None;
+    let connected = match hello_kind {
+        HelloKind::Shell {
+            pixel_mouse,
+            direct_graphics,
+            endpoint_keybindings,
+            mouse_capture,
+            surface_active,
+            surface_reuse,
+            surface_delta,
+            surface_scroll,
+        } => ServerEvent::ClientShellConnected {
             client_id,
             surface_cols: client_cols,
             surface_rows: client_rows,
@@ -901,22 +1041,42 @@ pub(crate) fn handle_client_handshake(
             surface_delta,
             surface_scroll,
             writer,
-        }
-    } else {
-        ServerEvent::ClientConnected {
+        },
+        HelloKind::Terminal { pixel_mouse } => ServerEvent::ClientConnected {
             client_id,
             cols: client_cols,
             rows: client_rows,
             cell_width_px,
             cell_height_px,
-            pixel_mouse: terminal_pixel_mouse,
+            pixel_mouse,
             writer,
+        },
+        HelloKind::Stream {
+            target,
+            takeover,
+            history_rows,
+        } => {
+            let input = StreamInputSlot::default();
+            stream_input = Some(input.clone());
+            ServerEvent::ClientStreamConnected {
+                client_id,
+                target,
+                takeover,
+                cols: client_cols,
+                rows: client_rows,
+                cell_width_px,
+                cell_height_px,
+                history_rows,
+                writer,
+                input,
+            }
         }
     };
     if let Err(err) = server_event_tx.blocking_send(connected) {
         match err.0 {
             ServerEvent::ClientConnected { writer, .. }
-            | ServerEvent::ClientShellConnected { writer, .. } => {
+            | ServerEvent::ClientShellConnected { writer, .. }
+            | ServerEvent::ClientStreamConnected { writer, .. } => {
                 send_shutdown_to_unregistered_client(&writer);
             }
             _ => {}
@@ -930,6 +1090,7 @@ pub(crate) fn handle_client_handshake(
         server_event_tx,
         should_quit,
         endpoint_control_writer.as_ref(),
+        stream_input.as_ref(),
     )
 }
 
@@ -1002,15 +1163,25 @@ fn client_read_loop(
     server_event_tx: &mpsc::Sender<ServerEvent>,
     should_quit: &Arc<AtomicBool>,
 ) -> io::Result<()> {
-    client_read_loop_with_endpoint_controls(stream, client_id, server_event_tx, should_quit, None)
+    client_read_loop_with_endpoint_controls(
+        stream,
+        client_id,
+        server_event_tx,
+        should_quit,
+        None,
+        None,
+    )
 }
 
+/// `stream_input` is set for a byte stream client: its input goes to the slot
+/// instead of the main loop.
 fn client_read_loop_with_endpoint_controls(
     mut stream: LocalStream,
     client_id: u64,
     server_event_tx: &mpsc::Sender<ServerEvent>,
     should_quit: &Arc<AtomicBool>,
     endpoint_control_writer: Option<&ClientControlWriter>,
+    stream_input: Option<&StreamInputSlot>,
 ) -> io::Result<()> {
     while !should_quit.load(Ordering::Acquire) {
         #[cfg(unix)]
@@ -1077,6 +1248,12 @@ fn client_read_loop_with_endpoint_controls(
                         crate::perf_flags::TraceId::Client(client_id),
                         data.len() as u64,
                     );
+                    if let Some(slot) = stream_input {
+                        if !slot.send(data) {
+                            debug!(client_id, "stream input before registration, dropping");
+                        }
+                        continue;
+                    }
                     ServerEvent::ClientInput { client_id, data }
                 }
             }
@@ -1416,7 +1593,20 @@ fn client_read_loop_with_endpoint_controls(
                 modifiers,
                 lines,
             },
-            ClientMessage::TerminalHello { .. } | ClientMessage::ClientShellHello { .. } => {
+            ClientMessage::StreamSnapshotRequest { history_rows } => ServerEvent::StreamResync {
+                client_id,
+                history_rows: protocol::clamp_stream_history_rows(history_rows),
+            },
+            ClientMessage::StreamHistoryRequest { before_row, rows } => {
+                ServerEvent::StreamHistory {
+                    client_id,
+                    before_row,
+                    rows,
+                }
+            }
+            ClientMessage::TerminalHello { .. }
+            | ClientMessage::ClientShellHello { .. }
+            | ClientMessage::TerminalStreamHello { .. } => {
                 // Duplicate handshake — ignore.
                 continue;
             }
@@ -2057,6 +2247,342 @@ mod tests {
             .expect("handshake thread join")
             .expect("handshake thread result");
         assert!(server_event_rx.try_recv().is_err());
+    }
+
+    fn handshake_reply(name: &str, hello: ClientMessage) -> (ServerMessage, ServerEvent) {
+        let (mut client_stream, server_stream, _path) = local_stream_pair(name);
+        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let handshake_quit = should_quit.clone();
+        let handle = std::thread::spawn(move || {
+            handle_client_handshake(server_stream, 42, &server_event_tx, &handshake_quit)
+        });
+        protocol::write_message(&mut client_stream, &hello).expect("write hello");
+        let welcome: ServerMessage =
+            protocol::read_message(&mut client_stream, MAX_FRAME_SIZE).expect("read welcome");
+        let event = recv_server_event(&mut server_event_rx, "connected event");
+        drop(client_stream);
+        should_quit.store(true, Ordering::Release);
+        handle
+            .join()
+            .expect("handshake thread join")
+            .expect("handshake thread result");
+        (welcome, event)
+    }
+
+    fn stream_hello(history_rows: u16) -> ClientMessage {
+        ClientMessage::TerminalStreamHello {
+            version: PROTOCOL_VERSION,
+            target: "w1:p1".into(),
+            takeover: true,
+            cols: 0,
+            rows: 30,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            history_rows,
+        }
+    }
+
+    // A stream hello must negotiate the byte stream encoding and reach the main
+    // loop as a stream connection, while a plain terminal hello keeps its
+    // stock encoding and event.
+    #[test]
+    fn handshake_negotiates_byte_stream_encoding() {
+        let (welcome, event) = handshake_reply("client-handshake-stream", stream_hello(60_000));
+        assert_eq!(
+            welcome,
+            ServerMessage::Welcome {
+                version: PROTOCOL_VERSION,
+                encoding: RenderEncoding::ByteStream,
+                error: None,
+            }
+        );
+        match event {
+            ServerEvent::ClientStreamConnected {
+                client_id,
+                target,
+                takeover,
+                cols,
+                rows,
+                cell_width_px,
+                cell_height_px,
+                history_rows,
+                writer,
+                input,
+            } => {
+                assert_eq!(client_id, 42);
+                assert_eq!(target, "w1:p1");
+                assert!(takeover);
+                assert_eq!((cols, rows), clamp_terminal_size(0, 30));
+                assert_eq!((cell_width_px, cell_height_px), (8, 16));
+                assert_eq!(history_rows, protocol::STREAM_HISTORY_ROWS_MAX);
+                assert!(!input.is_set(), "input slot starts empty");
+                drop(writer);
+            }
+            other => panic!("expected ClientStreamConnected, got {other:?}"),
+        }
+
+        let (welcome, event) = handshake_reply(
+            "client-handshake-plain",
+            ClientMessage::TerminalHello {
+                version: PROTOCOL_VERSION,
+                cols: 100,
+                rows: 30,
+                cell_width_px: 8,
+                cell_height_px: 16,
+                pixel_mouse: false,
+            },
+        );
+        assert!(matches!(
+            welcome,
+            ServerMessage::Welcome {
+                encoding: RenderEncoding::TerminalAnsi,
+                error: None,
+                ..
+            }
+        ));
+        assert!(matches!(event, ServerEvent::ClientConnected { .. }));
+    }
+
+    // A version mismatch is reported in the stream's own encoding and never
+    // registers a client.
+    #[test]
+    fn stream_handshake_rejects_incompatible_version() {
+        let (mut client_stream, server_stream, _path) =
+            local_stream_pair("client-handshake-stream-version");
+        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let handle = std::thread::spawn(move || {
+            handle_client_handshake(server_stream, 42, &server_event_tx, &should_quit)
+        });
+        let ClientMessage::TerminalStreamHello {
+            target,
+            takeover,
+            cols,
+            rows,
+            cell_width_px,
+            cell_height_px,
+            history_rows,
+            ..
+        } = stream_hello(500)
+        else {
+            unreachable!()
+        };
+        protocol::write_message(
+            &mut client_stream,
+            &ClientMessage::TerminalStreamHello {
+                version: PROTOCOL_VERSION + 1,
+                target,
+                takeover,
+                cols,
+                rows,
+                cell_width_px,
+                cell_height_px,
+                history_rows,
+            },
+        )
+        .unwrap();
+        let welcome: ServerMessage =
+            protocol::read_message(&mut client_stream, MAX_FRAME_SIZE).unwrap();
+        assert!(matches!(
+            welcome,
+            ServerMessage::Welcome {
+                encoding: RenderEncoding::ByteStream,
+                error: Some(_),
+                ..
+            }
+        ));
+        handle.join().unwrap().unwrap();
+        assert!(server_event_rx.try_recv().is_err());
+    }
+
+    struct RecordingSink(std::sync::mpsc::Sender<Vec<u8>>);
+
+    impl StreamInputSink for RecordingSink {
+        fn send(&self, data: Vec<u8>) {
+            let _ = self.0.send(data);
+        }
+    }
+
+    fn spawn_stream_read_loop(
+        name: &str,
+        slot: StreamInputSlot,
+    ) -> (
+        LocalStream,
+        mpsc::Receiver<ServerEvent>,
+        std::thread::JoinHandle<io::Result<()>>,
+        TestSocketPath,
+    ) {
+        let (client_stream, server_stream, path) = local_stream_pair(name);
+        let (server_event_tx, server_event_rx) = mpsc::channel(8);
+        let should_quit = Arc::new(AtomicBool::new(false));
+        let handle = std::thread::spawn(move || {
+            client_read_loop_with_endpoint_controls(
+                server_stream,
+                7,
+                &server_event_tx,
+                &should_quit,
+                None,
+                Some(&slot),
+            )
+        });
+        (client_stream, server_event_rx, handle, path)
+    }
+
+    // A second hello on an established stream connection is ignored, not
+    // treated as a new client.
+    #[test]
+    fn read_loop_ignores_duplicate_stream_hello() {
+        let (mut client_stream, mut server_event_rx, handle, _path) =
+            spawn_stream_read_loop("client-read-dup-stream-hello", StreamInputSlot::default());
+        let mut messages = Vec::new();
+        protocol::write_message(&mut messages, &stream_hello(500)).unwrap();
+        protocol::write_message(&mut messages, &ClientMessage::Detach).unwrap();
+        client_stream.write_all(&messages).unwrap();
+
+        assert!(matches!(
+            recv_server_event(&mut server_event_rx, "detach after duplicate hello"),
+            ServerEvent::ClientDetach { client_id: 7 }
+        ));
+        handle.join().unwrap().unwrap();
+        assert!(server_event_rx.try_recv().is_err());
+    }
+
+    // Stream input must reach the pane through the slot, in order, without
+    // ever passing through the main loop's event channel.
+    #[test]
+    fn read_loop_routes_stream_input_to_slot_without_main_loop() {
+        let slot = StreamInputSlot::default();
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        slot.set(Box::new(RecordingSink(input_tx)));
+        let (mut client_stream, mut server_event_rx, handle, _path) =
+            spawn_stream_read_loop("client-read-stream-input", slot.clone());
+        let mut messages = Vec::new();
+        for chunk in [&b"ab"[..], b"\x1b[A", b"c"] {
+            protocol::write_message(
+                &mut messages,
+                &ClientMessage::Input {
+                    data: chunk.to_vec(),
+                },
+            )
+            .unwrap();
+        }
+        protocol::write_message(&mut messages, &ClientMessage::Detach).unwrap();
+        client_stream.write_all(&messages).unwrap();
+
+        assert!(matches!(
+            recv_server_event(&mut server_event_rx, "detach after stream input"),
+            ServerEvent::ClientDetach { client_id: 7 }
+        ));
+        handle.join().unwrap().unwrap();
+        assert!(server_event_rx.try_recv().is_err(), "no ClientInput event");
+        let received: Vec<Vec<u8>> = input_rx.try_iter().collect();
+        assert_eq!(
+            received,
+            vec![b"ab".to_vec(), b"\x1b[A".to_vec(), b"c".to_vec()]
+        );
+    }
+
+    // Input that arrives before the client is registered (empty slot) is
+    // dropped rather than handed to the main loop as stock attach input.
+    #[test]
+    fn read_loop_drops_stream_input_while_slot_is_empty() {
+        let slot = StreamInputSlot::default();
+        let (mut client_stream, mut server_event_rx, handle, _path) =
+            spawn_stream_read_loop("client-read-stream-input-empty", slot);
+        let mut messages = Vec::new();
+        protocol::write_message(
+            &mut messages,
+            &ClientMessage::Input {
+                data: b"x".to_vec(),
+            },
+        )
+        .unwrap();
+        protocol::write_message(&mut messages, &ClientMessage::Detach).unwrap();
+        client_stream.write_all(&messages).unwrap();
+
+        assert!(matches!(
+            recv_server_event(&mut server_event_rx, "detach after early input"),
+            ServerEvent::ClientDetach { client_id: 7 }
+        ));
+        handle.join().unwrap().unwrap();
+    }
+
+    // A clear must stop delivery: an evicted client cannot type into the pane.
+    #[test]
+    fn stream_input_slot_clear_stops_delivery() {
+        let slot = StreamInputSlot::default();
+        let (input_tx, input_rx) = std::sync::mpsc::channel();
+        slot.set(Box::new(RecordingSink(input_tx)));
+        assert!(slot.send(b"a".to_vec()));
+        slot.clone().clear();
+        assert!(!slot.is_set());
+        assert!(!slot.send(b"b".to_vec()));
+        assert_eq!(input_rx.try_iter().collect::<Vec<_>>(), vec![b"a".to_vec()]);
+    }
+
+    // A snapshot request becomes a resync with the window clamped like the hello's.
+    #[test]
+    fn read_loop_stream_snapshot_request_emits_resync() {
+        let (mut client_stream, mut server_event_rx, handle, _path) =
+            spawn_stream_read_loop("client-read-stream-resync", StreamInputSlot::default());
+        let mut messages = Vec::new();
+        for history_rows in [0, 700, u16::MAX] {
+            protocol::write_message(
+                &mut messages,
+                &ClientMessage::StreamSnapshotRequest { history_rows },
+            )
+            .unwrap();
+        }
+        protocol::write_message(&mut messages, &ClientMessage::Detach).unwrap();
+        client_stream.write_all(&messages).unwrap();
+
+        for expected in [0, 700, protocol::STREAM_HISTORY_ROWS_MAX] {
+            match recv_server_event(&mut server_event_rx, "resync event") {
+                ServerEvent::StreamResync {
+                    client_id: 7,
+                    history_rows,
+                } => assert_eq!(history_rows, expected),
+                other => panic!("expected StreamResync, got {other:?}"),
+            }
+        }
+        assert!(matches!(
+            recv_server_event(&mut server_event_rx, "detach after resync"),
+            ServerEvent::ClientDetach { client_id: 7 }
+        ));
+        handle.join().unwrap().unwrap();
+    }
+
+    // A history request reaches the main loop unchanged.
+    #[test]
+    fn read_loop_stream_history_request_emits_history_event() {
+        let (mut client_stream, mut server_event_rx, handle, _path) =
+            spawn_stream_read_loop("client-read-stream-history", StreamInputSlot::default());
+        let mut messages = Vec::new();
+        protocol::write_message(
+            &mut messages,
+            &ClientMessage::StreamHistoryRequest {
+                before_row: 12_345,
+                rows: 500,
+            },
+        )
+        .unwrap();
+        protocol::write_message(&mut messages, &ClientMessage::Detach).unwrap();
+        client_stream.write_all(&messages).unwrap();
+
+        assert!(matches!(
+            recv_server_event(&mut server_event_rx, "history event"),
+            ServerEvent::StreamHistory {
+                client_id: 7,
+                before_row: 12_345,
+                rows: 500,
+            }
+        ));
+        assert!(matches!(
+            recv_server_event(&mut server_event_rx, "detach after history"),
+            ServerEvent::ClientDetach { client_id: 7 }
+        ));
+        handle.join().unwrap().unwrap();
     }
 
     #[test]

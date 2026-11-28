@@ -31,6 +31,26 @@ pub const MAX_GRAPHICS_FRAME_SIZE: usize = 32 * 1024 * 1024;
 /// Maximum clipboard image payload size for remote paste bridging.
 pub const MAX_CLIPBOARD_IMAGE_PAYLOAD: usize = 16 * 1024 * 1024;
 
+/// Largest history window a byte stream client may ask for, in rows. The server
+/// clamps `TerminalStreamHello::history_rows` and `StreamSnapshotRequest::history_rows`
+/// to this value.
+pub const STREAM_HISTORY_ROWS_MAX: u16 = 10_000;
+
+/// Most history rows one `StreamHistoryChunk` carries. A request is further
+/// clamped to `STREAM_SNAPSHOT_CELL_BUDGET / cols` at wide sizes.
+#[cfg_attr(not(test), allow(dead_code))] // read by the snapshot and chunk builders
+pub const STREAM_HISTORY_CHUNK_ROWS_MAX: u16 = 500;
+
+/// Cells one lock-held snapshot or history-chunk build may format. The screen
+/// is always sent whole; history rows fill what the screen leaves of the budget.
+#[cfg_attr(not(test), allow(dead_code))] // read by the snapshot and chunk builders
+pub const STREAM_SNAPSHOT_CELL_BUDGET: usize = 150_000;
+
+/// Largest encoded snapshot replay, kept below `MAX_FRAME_SIZE`. A larger build
+/// is retried with half the history rows, down to none.
+#[cfg_attr(not(test), allow(dead_code))] // read by the snapshot builder
+pub const STREAM_SNAPSHOT_MAX_BYTES: usize = 1_500_000;
+
 /// Length of the u32 little-endian length prefix in bytes.
 const LENGTH_PREFIX_BYTES: usize = 4;
 
@@ -45,6 +65,8 @@ pub enum RenderEncoding {
     SemanticFrame,
     /// Send already-diffed terminal ANSI byte streams.
     TerminalAnsi,
+    /// Send the pane's raw VT byte stream with a replayable snapshot; no frames.
+    ByteStream,
 }
 
 /// Size of the pane surface requested by a client-owned shell.
@@ -460,6 +482,8 @@ impl ClientInputEvent {
 ///
 /// Variant order is frozen for endpoint generation 1. Add compatible endpoint
 /// behavior through `EndpointControl` or advertised API methods, not new enum variants.
+/// Direct-terminal byte stream messages are appended after `EndpointControl`; tags
+/// 0-20 stay byte-identical.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClientMessage {
     /// Direct terminal handshake: announces protocol version and terminal dimensions.
@@ -614,6 +638,36 @@ pub enum ClientMessage {
     /// This variant is append-only. Its bincode tag and two-string payload are part
     /// of endpoint generation 1 and must not change.
     EndpointControl { kind: String, data: String },
+
+    /// Direct terminal byte stream handshake: become the controller of `target`
+    /// and receive its raw VT byte stream instead of rendered frames.
+    TerminalStreamHello {
+        version: u32,
+        /// Terminal id, pane id or agent target.
+        target: String,
+        /// Replace an existing controller for this terminal.
+        takeover: bool,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+        /// History window in rows; clamped to `STREAM_HISTORY_ROWS_MAX`.
+        history_rows: u16,
+    },
+
+    /// Ask for a fresh snapshot of the stream's terminal.
+    StreamSnapshotRequest {
+        /// 0 keeps the current history window; any other value replaces it,
+        /// clamped like the hello's.
+        history_rows: u16,
+    },
+
+    /// Ask for the history rows just above absolute row `before_row`.
+    StreamHistoryRequest {
+        before_row: u64,
+        /// Clamped to the chunk row limit.
+        rows: u16,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1380,6 +1434,8 @@ pub struct SemanticNotification {
 ///
 /// Variant order is frozen for endpoint generation 1. Add compatible endpoint
 /// behavior through `EndpointControl`, and ignore unrecognized named controls.
+/// Direct-terminal byte stream messages are appended after `EndpointControl`; tags
+/// 0-20 stay byte-identical.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ServerMessage {
     /// Handshake response: server acknowledges (or rejects) the client.
@@ -1501,6 +1557,144 @@ pub enum ServerMessage {
     /// This variant is append-only. Its bincode tag and two-string payload are part
     /// of endpoint generation 1 and must not change.
     EndpointControl { kind: String, data: String },
+
+    /// Replayable state of a byte stream terminal at a stream offset.
+    StreamSnapshot(Box<StreamSnapshot>),
+
+    /// Raw VT bytes of a byte stream terminal.
+    StreamBytes {
+        /// Stream offset of `bytes[0]`.
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+
+    /// A terminal state change with no byte form, ordered within the stream.
+    StreamEvent {
+        /// Stream offset of the next byte after the change.
+        offset: u64,
+        event: StreamEvent,
+    },
+
+    /// The byte stream is over; the client must not expect more stream messages.
+    StreamEnded { reason: StreamEndReason },
+
+    /// History rows `first_row..before_row`, oldest first. Independent of the
+    /// stream offset.
+    StreamHistoryChunk {
+        before_row: u64,
+        first_row: u64,
+        /// Oldest absolute history row the server still retains.
+        oldest_row: u64,
+        /// History numbering epoch; a chunk from another epoch is stale.
+        history_epoch: u32,
+        rows: u16,
+        ansi: Vec<u8>,
+    },
+}
+
+// ---------------------------------------------------------------------------
+// Byte stream payloads
+// ---------------------------------------------------------------------------
+
+/// Terminal state change with no byte form. Append-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamEvent {
+    Resize {
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    },
+    /// The effective default palette: exactly 256 entries.
+    DefaultPalette { palette: Vec<[u8; 3]> },
+    /// `None` when the host appearance is unknown.
+    ColorScheme { light: Option<bool> },
+    /// A DEC private mode set without bytes.
+    Mode { mode: u16, enabled: bool },
+}
+
+/// Why a byte stream ended. Append-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamEndReason {
+    TakenOver,
+    PaneExited,
+    PaneNotFound,
+    ServerShutdown,
+    Detached,
+    SnapshotTooLarge,
+}
+
+/// Why a snapshot was sent. Append-only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamSnapshotReason {
+    Subscribe,
+    Overflow,
+    Requested,
+    Invalidated,
+}
+
+/// Replayable terminal state at stream offset `offset`. The client resets to
+/// `cols x rows`, replays the payload, then expects bytes from exactly `offset`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamSnapshot {
+    pub offset: u64,
+    pub reason: StreamSnapshotReason,
+    pub cols: u16,
+    pub rows: u16,
+    pub payload: StreamSnapshotPayload,
+}
+
+/// Snapshot encoding. Append-only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StreamSnapshotPayload {
+    /// VT bytes that rebuild the active screen and recent history, plus the
+    /// state the replay cannot carry; `state` overrides anything `ansi` set.
+    VtReplay {
+        ansi: Vec<u8>,
+        state: StreamStateRecord,
+    },
+}
+
+/// Authoritative terminal state carried beside a snapshot replay.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamStateRecord {
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+    pub alternate_screen: bool,
+    /// The replay is the alternate screen; the primary screen follows in a
+    /// later snapshot.
+    pub primary_omitted: bool,
+    pub cursor_x: u16,
+    pub cursor_y: u16,
+    pub cursor_visible: bool,
+    pub cursor_blinking: bool,
+    /// DECSCUSR shape, 0-6.
+    pub cursor_style: u8,
+    /// DEC private modes and whether each is set.
+    pub modes: Vec<(u16, bool)>,
+    pub kitty_keyboard_flags: u8,
+    pub modify_other_keys: bool,
+    pub default_fg: Option<[u8; 3]>,
+    pub default_bg: Option<[u8; 3]>,
+    pub cursor_color: Option<[u8; 3]>,
+    /// Effective palette: 256 entries.
+    pub palette: Vec<[u8; 3]>,
+    /// Absolute index of the snapshot's first history row.
+    pub history_first_row: u64,
+    /// Oldest absolute history row the server still retains.
+    pub oldest_row: u64,
+    pub history_epoch: u32,
+    /// History rows this snapshot carries, after the cell budget.
+    pub history_rows_sent: u16,
+    /// The subscriber's clamped history window; the client fetches the rest in chunks.
+    pub window_rows: u16,
+}
+
+/// Clamp a requested history window to `STREAM_HISTORY_ROWS_MAX`.
+pub fn clamp_stream_history_rows(rows: u16) -> u16 {
+    rows.min(STREAM_HISTORY_ROWS_MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -2110,6 +2304,392 @@ mod tests {
             }),
             20
         );
+        assert_eq!(tag(&stream_hello()), 21);
+        assert_eq!(
+            tag(&ClientMessage::StreamSnapshotRequest { history_rows: 0 }),
+            22
+        );
+        assert_eq!(
+            tag(&ClientMessage::StreamHistoryRequest {
+                before_row: 0,
+                rows: 0,
+            }),
+            23
+        );
+    }
+
+    fn stream_hello() -> ClientMessage {
+        ClientMessage::TerminalStreamHello {
+            version: PROTOCOL_VERSION,
+            target: "w1:p1".into(),
+            takeover: true,
+            cols: 120,
+            rows: 40,
+            cell_width_px: 9,
+            cell_height_px: 18,
+            history_rows: 500,
+        }
+    }
+
+    fn sample_stream_snapshot() -> StreamSnapshot {
+        StreamSnapshot {
+            offset: 1 << 40,
+            reason: StreamSnapshotReason::Subscribe,
+            cols: 120,
+            rows: 40,
+            payload: StreamSnapshotPayload::VtReplay {
+                ansi: b"\x1b[0mhello\r\n\x1b[?25l".to_vec(),
+                state: StreamStateRecord {
+                    cols: 120,
+                    rows: 40,
+                    cell_width_px: 9,
+                    cell_height_px: 18,
+                    alternate_screen: true,
+                    primary_omitted: true,
+                    cursor_x: 5,
+                    cursor_y: 39,
+                    cursor_visible: false,
+                    cursor_blinking: true,
+                    cursor_style: 6,
+                    modes: vec![(1, true), (25, false), (2004, true)],
+                    kitty_keyboard_flags: 0b1_1111,
+                    modify_other_keys: true,
+                    default_fg: Some([220, 221, 222]),
+                    default_bg: None,
+                    cursor_color: Some([1, 2, 3]),
+                    palette: (0..=255u8)
+                        .map(|i| [i, i.wrapping_mul(3), 255 - i])
+                        .collect(),
+                    history_first_row: u64::MAX - 7,
+                    oldest_row: 42,
+                    history_epoch: 3,
+                    history_rows_sent: 500,
+                    window_rows: 10_000,
+                },
+            },
+        }
+    }
+
+    fn roundtrip<T: Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(
+        value: &T,
+    ) {
+        let config = bincode::config::standard();
+        let encoded = bincode::serde::encode_to_vec(value, config).unwrap();
+        let (decoded, used): (T, _) = bincode::serde::decode_from_slice(&encoded, config).unwrap();
+        assert_eq!(&decoded, value);
+        assert_eq!(used, encoded.len());
+    }
+
+    // The stream hello carries every field the server needs to register the
+    // client, unchanged through the wire.
+    #[test]
+    fn stream_hello_roundtrip() {
+        roundtrip(&stream_hello());
+        roundtrip(&ClientMessage::StreamSnapshotRequest { history_rows: 700 });
+    }
+
+    // A snapshot keeps its offset, replay bytes and every state record field.
+    #[test]
+    fn stream_snapshot_roundtrip() {
+        roundtrip(&ServerMessage::StreamSnapshot(Box::new(
+            sample_stream_snapshot(),
+        )));
+        for reason in [
+            StreamSnapshotReason::Overflow,
+            StreamSnapshotReason::Requested,
+            StreamSnapshotReason::Invalidated,
+        ] {
+            let mut snapshot = sample_stream_snapshot();
+            snapshot.reason = reason;
+            roundtrip(&ServerMessage::StreamSnapshot(Box::new(snapshot)));
+        }
+    }
+
+    // Bytes, events and end reasons keep their offsets and payloads exactly.
+    #[test]
+    fn stream_bytes_roundtrip() {
+        roundtrip(&ServerMessage::StreamBytes {
+            offset: u64::MAX - 3,
+            bytes: (0..=255u8).collect(),
+        });
+        for event in [
+            StreamEvent::Resize {
+                cols: 200,
+                rows: 60,
+                cell_width_px: 9,
+                cell_height_px: 18,
+            },
+            StreamEvent::DefaultPalette {
+                palette: vec![[9, 8, 7]; 256],
+            },
+            StreamEvent::ColorScheme { light: None },
+            StreamEvent::ColorScheme { light: Some(true) },
+            StreamEvent::Mode {
+                mode: 2004,
+                enabled: false,
+            },
+        ] {
+            roundtrip(&ServerMessage::StreamEvent { offset: 77, event });
+        }
+        for reason in [
+            StreamEndReason::TakenOver,
+            StreamEndReason::PaneExited,
+            StreamEndReason::PaneNotFound,
+            StreamEndReason::ServerShutdown,
+            StreamEndReason::Detached,
+            StreamEndReason::SnapshotTooLarge,
+        ] {
+            roundtrip(&ServerMessage::StreamEnded { reason });
+        }
+    }
+
+    // A history request and its chunk keep absolute row numbers and the epoch.
+    #[test]
+    fn stream_history_request_and_chunk_roundtrip() {
+        roundtrip(&ClientMessage::StreamHistoryRequest {
+            before_row: u64::MAX,
+            rows: STREAM_HISTORY_CHUNK_ROWS_MAX,
+        });
+        roundtrip(&ServerMessage::StreamHistoryChunk {
+            before_row: 1_000_500,
+            first_row: 1_000_000,
+            oldest_row: 12,
+            history_epoch: u32::MAX,
+            rows: 500,
+            ansi: b"row\r\n".repeat(500),
+        });
+        roundtrip(&ServerMessage::StreamHistoryChunk {
+            before_row: 3,
+            first_row: 3,
+            oldest_row: 3,
+            history_epoch: 0,
+            rows: 0,
+            ansi: Vec::new(),
+        });
+    }
+
+    // The window a client asks for is clamped to the server maximum, and the
+    // budget constants keep a snapshot inside one frame.
+    #[test]
+    fn stream_history_window_clamps_to_maximum() {
+        assert_eq!(clamp_stream_history_rows(0), 0);
+        assert_eq!(clamp_stream_history_rows(500), 500);
+        assert_eq!(clamp_stream_history_rows(10_000), 10_000);
+        assert_eq!(clamp_stream_history_rows(10_001), STREAM_HISTORY_ROWS_MAX);
+        assert_eq!(clamp_stream_history_rows(u16::MAX), STREAM_HISTORY_ROWS_MAX);
+        const _: () = assert!(STREAM_SNAPSHOT_MAX_BYTES < MAX_FRAME_SIZE);
+        const _: () =
+            assert!(STREAM_HISTORY_CHUNK_ROWS_MAX as usize * 200 <= STREAM_SNAPSHOT_CELL_BUDGET);
+    }
+
+    // Appending the stream variants must not change a single byte of any
+    // existing message: stock clients and servers decode tags 0-20 as before.
+    // The frozen digest tests above stay untouched; these bytes were recorded
+    // before the append.
+    #[test]
+    fn legacy_variants_decode_unchanged_after_stream_append() {
+        let config = bincode::config::standard();
+        let hello = ClientMessage::TerminalHello {
+            version: 22,
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            pixel_mouse: true,
+        };
+        let hello_bytes = [0u8, 22, 80, 24, 8, 16, 1];
+        assert_eq!(
+            bincode::serde::encode_to_vec(&hello, config).unwrap(),
+            hello_bytes
+        );
+        let (decoded, _): (ClientMessage, _) =
+            bincode::serde::decode_from_slice(&hello_bytes, config).unwrap();
+        assert_eq!(decoded, hello);
+
+        let welcome = ServerMessage::Welcome {
+            version: 22,
+            encoding: RenderEncoding::TerminalAnsi,
+            error: None,
+        };
+        assert_eq!(
+            bincode::serde::encode_to_vec(&welcome, config).unwrap(),
+            [0u8, 22, 1, 0]
+        );
+        assert_eq!(
+            bincode::serde::encode_to_vec(RenderEncoding::SemanticFrame, config).unwrap(),
+            [0u8]
+        );
+        assert_eq!(
+            bincode::serde::encode_to_vec(RenderEncoding::ByteStream, config).unwrap(),
+            [2u8]
+        );
+        assert_eq!(
+            bincode::serde::encode_to_vec(ClientMessage::Detach, config).unwrap(),
+            [4u8]
+        );
+        for endpoint_control in [
+            bincode::serde::encode_to_vec(
+                ClientMessage::EndpointControl {
+                    kind: String::new(),
+                    data: String::new(),
+                },
+                config,
+            )
+            .unwrap(),
+            bincode::serde::encode_to_vec(
+                ServerMessage::EndpointControl {
+                    kind: String::new(),
+                    data: String::new(),
+                },
+                config,
+            )
+            .unwrap(),
+        ] {
+            assert_eq!(endpoint_control, [20, 0, 0]);
+        }
+        assert_eq!(
+            encoded_sha256(&ClientMessage::ClientShellResize {
+                cell_width_px: 8,
+                cell_height_px: 16,
+                surface_size: ClientSurfaceSize { cols: 74, rows: 29 },
+                pixel_mouse: true,
+            }),
+            "676d6376202750e72c45ff511e256b6154d3d20c0ee088d3792fa3a69d9704b9"
+        );
+    }
+
+    // A stock peer, whose enums end at `EndpointControl`, gets a decode error
+    // (and drops the connection) for any stream message; it never panics or
+    // misreads one as a legacy message.
+    #[test]
+    fn stock_style_decoder_rejects_unknown_stream_tag_cleanly() {
+        // Variant order of the stock enums, tags 0-20. Only the variants the
+        // test decodes carry their real fields.
+        #[derive(Debug, PartialEq, Deserialize)]
+        enum StockClientMessage {
+            TerminalHello,
+            Input,
+            ClipboardImage,
+            Resize,
+            Detach,
+            AttachTerminal,
+            AttachScroll,
+            ObserveTerminal,
+            ControlTerminal,
+            GraphicsTransmissionResult,
+            GraphicsTransmissionStarted,
+            ClientShellHello,
+            ClientShellResize,
+            ClientShellPaneInput,
+            ClientShellPopupInput,
+            ClientShellEndpointRequest,
+            AttachMouse,
+            ClientShellHostTheme,
+            ClientShellFocus,
+            ClientShellMouseCapture,
+            EndpointControl { kind: String, data: String },
+        }
+        #[derive(Debug, PartialEq, Deserialize)]
+        enum StockServerMessage {
+            V0,
+            V1,
+            V2,
+            V3,
+            V4,
+            V5,
+            V6,
+            V7,
+            V8,
+            V9,
+            V10,
+            V11,
+            V12,
+            V13,
+            V14,
+            V15,
+            V16,
+            V17,
+            V18,
+            V19,
+            EndpointControl { kind: String, data: String },
+        }
+        let config = bincode::config::standard();
+        fn encode<T: Serialize>(value: &T) -> Vec<u8> {
+            bincode::serde::encode_to_vec(value, bincode::config::standard()).unwrap()
+        }
+
+        let (decoded, _): (StockClientMessage, _) =
+            bincode::serde::decode_from_slice(&encode(&ClientMessage::Detach), config).unwrap();
+        assert_eq!(decoded, StockClientMessage::Detach);
+        let (decoded, _): (StockClientMessage, _) = bincode::serde::decode_from_slice(
+            &encode(&ClientMessage::EndpointControl {
+                kind: "k".into(),
+                data: "d".into(),
+            }),
+            config,
+        )
+        .unwrap();
+        assert_eq!(
+            decoded,
+            StockClientMessage::EndpointControl {
+                kind: "k".into(),
+                data: "d".into(),
+            }
+        );
+
+        for message in [
+            stream_hello(),
+            ClientMessage::StreamSnapshotRequest { history_rows: 1 },
+            ClientMessage::StreamHistoryRequest {
+                before_row: 1,
+                rows: 1,
+            },
+        ] {
+            let bytes = encode(&message);
+            assert!(
+                bincode::serde::decode_from_slice::<StockClientMessage, _>(&bytes, config).is_err(),
+                "{message:?} must not decode as a stock message"
+            );
+            assert!(read_message::<_, StockClientMessage>(
+                &mut framed(&bytes).as_slice(),
+                MAX_FRAME_SIZE
+            )
+            .is_err());
+        }
+        for message in [
+            ServerMessage::StreamSnapshot(Box::new(sample_stream_snapshot())),
+            ServerMessage::StreamBytes {
+                offset: 0,
+                bytes: vec![1],
+            },
+            ServerMessage::StreamEvent {
+                offset: 0,
+                event: StreamEvent::ColorScheme { light: None },
+            },
+            ServerMessage::StreamEnded {
+                reason: StreamEndReason::Detached,
+            },
+            ServerMessage::StreamHistoryChunk {
+                before_row: 0,
+                first_row: 0,
+                oldest_row: 0,
+                history_epoch: 0,
+                rows: 0,
+                ansi: Vec::new(),
+            },
+        ] {
+            let bytes = encode(&message);
+            assert!(
+                bincode::serde::decode_from_slice::<StockServerMessage, _>(&bytes, config).is_err(),
+                "{message:?} must not decode as a stock message"
+            );
+        }
+    }
+
+    fn framed(payload: &[u8]) -> Vec<u8> {
+        let mut framed = (payload.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(payload);
+        framed
     }
 
     #[test]
@@ -2780,6 +3360,46 @@ mod tests {
                 data: String::new(),
             }),
             20
+        );
+        assert_eq!(
+            tag(&ServerMessage::StreamSnapshot(Box::new(
+                sample_stream_snapshot()
+            ))),
+            21
+        );
+        assert_eq!(
+            tag(&ServerMessage::StreamBytes {
+                offset: 0,
+                bytes: Vec::new(),
+            }),
+            22
+        );
+        assert_eq!(
+            tag(&ServerMessage::StreamEvent {
+                offset: 0,
+                event: StreamEvent::Mode {
+                    mode: 1,
+                    enabled: true,
+                },
+            }),
+            23
+        );
+        assert_eq!(
+            tag(&ServerMessage::StreamEnded {
+                reason: StreamEndReason::TakenOver,
+            }),
+            24
+        );
+        assert_eq!(
+            tag(&ServerMessage::StreamHistoryChunk {
+                before_row: 0,
+                first_row: 0,
+                oldest_row: 0,
+                history_epoch: 0,
+                rows: 0,
+                ansi: Vec::new(),
+            }),
+            25
         );
     }
 

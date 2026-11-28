@@ -152,8 +152,11 @@ impl HeadlessServer {
                             .is_some_and(crate::terminal::TerminalRuntime::sgr_pixel_mouse_enabled);
                     Some((client_id, child_requests_mouse, sgr_pixels))
                 }
+                // A byte stream client tracks mouse reporting itself from the
+                // snapshot and the bytes.
                 ClientConnectionMode::TerminalPending
-                | ClientConnectionMode::TerminalObserve { .. } => None,
+                | ClientConnectionMode::TerminalObserve { .. }
+                | ClientConnectionMode::TerminalStream { .. } => None,
             })
             .collect::<Vec<_>>();
 
@@ -360,7 +363,7 @@ impl HeadlessServer {
         self.app.render_dirty.set_immediate_pty_sources(pane_ids);
     }
 
-    fn pty_render_targets(&self) -> (bool, HashSet<&str>) {
+    pub(super) fn pty_render_targets(&self) -> (bool, HashSet<&str>) {
         let mut has_app_target = false;
         let mut direct_terminal_targets = HashSet::new();
         for client in self
@@ -377,7 +380,9 @@ impl HeadlessServer {
                 | ClientConnectionMode::TerminalObserve { terminal_id } => {
                     direct_terminal_targets.insert(terminal_id.as_str());
                 }
-                ClientConnectionMode::TerminalPending => {}
+                // A pane only byte stream clients view needs no render pass.
+                ClientConnectionMode::TerminalPending
+                | ClientConnectionMode::TerminalStream { .. } => {}
             }
         }
         (has_app_target, direct_terminal_targets)
@@ -774,7 +779,9 @@ impl HeadlessServer {
                     ));
                     frame
                 }
-                ClientConnectionMode::TerminalPending => continue,
+                // Byte stream clients are not render targets.
+                ClientConnectionMode::TerminalPending
+                | ClientConnectionMode::TerminalStream { .. } => continue,
                 ClientConnectionMode::TerminalAttach { terminal_id }
                 | ClientConnectionMode::TerminalObserve { terminal_id } => {
                     let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) else {

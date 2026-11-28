@@ -2216,6 +2216,14 @@ async fn run_client_loop(
                     ServerMessage::Welcome { .. } => {
                         debug!("received unexpected Welcome in main loop");
                     }
+                    // Byte stream messages go only to byte stream clients.
+                    ServerMessage::StreamSnapshot(_)
+                    | ServerMessage::StreamBytes { .. }
+                    | ServerMessage::StreamEvent { .. }
+                    | ServerMessage::StreamEnded { .. }
+                    | ServerMessage::StreamHistoryChunk { .. } => {
+                        debug!("ignoring unexpected byte stream message");
+                    }
                 }
             }
             ClientLoopEvent::ServerDisconnected {

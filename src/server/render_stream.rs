@@ -41,7 +41,9 @@ impl ClientRenderState {
                 surface_scroll: false,
                 recompute_pending: false,
             },
-            RenderEncoding::TerminalAnsi => Self::TerminalAnsi {
+            // Byte stream clients are never rendered to; the ANSI state is an
+            // unused placeholder.
+            RenderEncoding::TerminalAnsi | RenderEncoding::ByteStream => Self::TerminalAnsi {
                 blit_encoder: BlitEncoder::new(),
                 seq: 0,
                 repaint_pending: false,

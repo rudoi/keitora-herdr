@@ -54,7 +54,7 @@ use crate::server::client_shell::{
     render_pane_surface as render_client_shell_pane_surface,
     snapshot_with_completions as client_shell_snapshot,
 };
-use crate::server::client_transport::ServerEvent;
+use crate::server::client_transport::{ClientWriter, ServerEvent};
 use crate::server::clients::{
     latest_shell_client, render_targets, terminal_stream_client_ids, ClientConnection,
     ClientConnectionMode, ClientShellInputTarget, DeferredRender,
@@ -98,8 +98,6 @@ use crate::protocol::MAX_GRAPHICS_FRAME_SIZE;
 
 #[cfg(test)]
 use crate::protocol::RenderEncoding;
-#[cfg(test)]
-use crate::server::client_transport::ClientWriter;
 #[cfg(test)]
 use std::fs;
 
@@ -649,7 +647,8 @@ impl HeadlessServer {
                     }
                     LoopEvent::ServerEvent(
                         ServerEvent::ClientConnected { writer, .. }
-                        | ServerEvent::ClientShellConnected { writer, .. },
+                        | ServerEvent::ClientShellConnected { writer, .. }
+                        | ServerEvent::ClientStreamConnected { writer, .. },
                     ) => {
                         if let Ok(message) =
                             Self::frame_server_message(&ServerMessage::ServerShutdown {
@@ -969,7 +968,12 @@ impl HeadlessServer {
             let held_inputs = removed.drain_shell_held_inputs();
             self.release_client_shell_inputs(client_id, held_inputs);
             crate::server::clipboard_image::remove_files(removed.staged_clipboard_files);
-            if let ClientConnectionMode::TerminalAttach { terminal_id } = removed.mode {
+            if let Some(stream) = &removed.stream {
+                stream.input.clear();
+            }
+            if let ClientConnectionMode::TerminalAttach { terminal_id }
+            | ClientConnectionMode::TerminalStream { terminal_id } = removed.mode
+            {
                 self.terminal_attach_owners.remove(&terminal_id);
                 if let Some(terminal_id) = self.terminal_id_by_string(&terminal_id) {
                     self.app
@@ -1027,7 +1031,9 @@ impl HeadlessServer {
 
     fn remove_client_and_resize_if_needed(&mut self, client_id: u64) {
         let restore_shell_controller = self.clients.get(&client_id).and_then(|client| {
-            let ClientConnectionMode::TerminalAttach { terminal_id } = &client.mode else {
+            let (ClientConnectionMode::TerminalAttach { terminal_id }
+            | ClientConnectionMode::TerminalStream { terminal_id }) = &client.mode
+            else {
                 return None;
             };
             self.shell_geometry_controller_for_terminal(terminal_id)
@@ -1080,7 +1086,8 @@ impl HeadlessServer {
         self.server_event_rx.close();
         while let Some(event) = self.server_event_rx.recv().await {
             if let ServerEvent::ClientConnected { writer, .. }
-            | ServerEvent::ClientShellConnected { writer, .. } = event
+            | ServerEvent::ClientShellConnected { writer, .. }
+            | ServerEvent::ClientStreamConnected { writer, .. } = event
             {
                 if let Ok(message) = Self::frame_server_message(&ServerMessage::ServerShutdown {
                     reason: Some("server is shutting down".to_owned()),
@@ -1685,17 +1692,60 @@ impl HeadlessServer {
         let client_ids = terminal_stream_client_ids(&self.clients, terminal_id);
 
         for client_id in client_ids {
-            self.send_to_client(
-                client_id,
-                ServerMessage::ServerShutdown {
-                    reason: Some(reason.clone()),
-                },
-            );
+            if self.is_byte_stream_client(client_id) {
+                self.end_byte_stream(client_id, protocol::StreamEndReason::PaneExited);
+            } else {
+                self.send_to_client(
+                    client_id,
+                    ServerMessage::ServerShutdown {
+                        reason: Some(reason.clone()),
+                    },
+                );
+            }
             self.remove_client_and_resize_if_needed(client_id);
         }
     }
 
+    fn is_byte_stream_client(&self, client_id: u64) -> bool {
+        self.clients.get(&client_id).is_some_and(|client| {
+            matches!(client.mode, ClientConnectionMode::TerminalStream { .. })
+        })
+    }
+
+    /// Stops a byte stream client's input, then tells it the stream is over.
+    /// The caller removes the client.
+    fn end_byte_stream(&mut self, client_id: u64, reason: protocol::StreamEndReason) {
+        if let Some(stream) = self
+            .clients
+            .get(&client_id)
+            .and_then(|client| client.stream.as_ref())
+        {
+            stream.input.clear();
+        }
+        self.send_to_client(client_id, ServerMessage::StreamEnded { reason });
+    }
+
+    /// Removes the current controller of a terminal so another client can take
+    /// it over. Shared by terminal attach and byte stream connections.
+    fn evict_terminal_owner(&mut self, owner: u64) {
+        if self.is_byte_stream_client(owner) {
+            self.end_byte_stream(owner, protocol::StreamEndReason::TakenOver);
+        } else {
+            self.send_to_client(
+                owner,
+                ServerMessage::ServerShutdown {
+                    reason: Some("terminal attach taken over".to_owned()),
+                },
+            );
+        }
+        self.remove_client_and_resize_if_needed(owner);
+    }
+
     fn send_terminal_stream_detach_shutdown(&mut self, client_id: u64) {
+        if self.is_byte_stream_client(client_id) {
+            self.end_byte_stream(client_id, protocol::StreamEndReason::Detached);
+            return;
+        }
         if matches!(
             self.clients.get(&client_id).map(|client| &client.mode),
             Some(
@@ -1798,13 +1848,7 @@ impl HeadlessServer {
                 return false;
             }
             if existing_owner != client_id {
-                self.send_to_client(
-                    existing_owner,
-                    ServerMessage::ServerShutdown {
-                        reason: Some("terminal attach taken over".to_owned()),
-                    },
-                );
-                self.remove_client_and_resize_if_needed(existing_owner);
+                self.evict_terminal_owner(existing_owner);
             }
         }
 
@@ -1837,6 +1881,103 @@ impl HeadlessServer {
             runtime.resize(rows, cols, cell_size.width_px, cell_size.height_px);
         }
         true
+    }
+
+    /// Registers a byte stream client as the controller of its target terminal.
+    /// Every failure ends the stream and leaves the client unregistered.
+    #[allow(clippy::too_many_arguments)]
+    fn connect_stream_client(
+        &mut self,
+        client_id: u64,
+        target: String,
+        takeover: bool,
+        (cols, rows): (u16, u16),
+        cell_size: crate::kitty_graphics::HostCellSize,
+        history_rows: u16,
+        writer: ClientWriter,
+        input: crate::server::client_transport::StreamInputSlot,
+    ) -> bool {
+        let end_unregistered = |writer: &ClientWriter, message: ServerMessage| {
+            if let Ok(framed) = Self::frame_server_message(&message) {
+                let _ = writer.control.send(framed);
+            }
+        };
+        let not_found = ServerMessage::StreamEnded {
+            reason: protocol::StreamEndReason::PaneNotFound,
+        };
+        let Some(terminal_id) = self.resolve_terminal_target_id_string(&target) else {
+            end_unregistered(&writer, not_found);
+            return false;
+        };
+        let Some(real_terminal_id) = self.terminal_id_by_string(&terminal_id) else {
+            end_unregistered(&writer, not_found);
+            return false;
+        };
+        if self
+            .pending_alt_screen_reads
+            .iter()
+            .any(|pending| pending.terminal_id == real_terminal_id)
+        {
+            end_unregistered(
+                &writer,
+                ServerMessage::ServerShutdown {
+                    reason: Some(format!(
+                        "terminal stream failed: terminal {terminal_id} has a read in progress; retry"
+                    )),
+                },
+            );
+            return false;
+        }
+        if let Some(existing_owner) = self.terminal_attach_owners.get(&terminal_id).copied() {
+            if !takeover {
+                end_unregistered(
+                    &writer,
+                    ServerMessage::ServerShutdown {
+                        reason: Some(
+                            "terminal already has a controller; retry with takeover".to_owned(),
+                        ),
+                    },
+                );
+                return false;
+            }
+            self.evict_terminal_owner(existing_owner);
+        }
+
+        let stamp = self.allocate_activity_stamp();
+        let mut connection = ClientConnection::new_with_mode(
+            ClientConnectionMode::TerminalStream {
+                terminal_id: terminal_id.clone(),
+            },
+            (cols, rows),
+            cell_size,
+            stamp,
+            protocol::RenderEncoding::ByteStream,
+            Some(writer),
+        );
+        connection.stream = Some(crate::server::clients::StreamClientState {
+            history_rows,
+            input,
+        });
+        self.clients.insert(client_id, connection);
+        self.terminal_attach_owners
+            .insert(terminal_id.clone(), client_id);
+        self.app
+            .state
+            .direct_attach_resize_locks
+            .insert(real_terminal_id.clone());
+        info!(client_id, cols, rows, history_rows, terminal_id = %terminal_id, "terminal stream client connected");
+
+        // Resuming a pending agent spawns the runtime, so it runs before the
+        // runtime is looked up.
+        self.app
+            .start_pending_agent_resume_for_terminal(&real_terminal_id, rows, cols, true);
+        let Some(runtime) = self.app.terminal_runtimes.get(&real_terminal_id) else {
+            self.end_byte_stream(client_id, protocol::StreamEndReason::PaneNotFound);
+            self.remove_client_and_resize_if_needed(client_id);
+            return false;
+        };
+        runtime.resize(rows, cols, cell_size.width_px, cell_size.height_px);
+        false
     }
 
     fn client_is_pending_terminal_mode(&self, client_id: u64) -> bool {
@@ -2225,6 +2366,23 @@ impl HeadlessServer {
                         runtime.resize(rows, cols, cell_size.width_px, cell_size.height_px);
                     }
                     return true;
+                }
+                // A byte stream client learns the applied size from the stream
+                // itself, so its resize needs no render.
+                if let Some(ClientConnection {
+                    mode: ClientConnectionMode::TerminalStream { terminal_id },
+                    terminal_size,
+                    cell_size,
+                    ..
+                }) = self.clients.get_mut(&client_id)
+                {
+                    *terminal_size = (cols, rows);
+                    *cell_size = observed;
+                    let terminal_id = terminal_id.clone();
+                    if let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) {
+                        runtime.resize(rows, cols, observed.width_px, observed.height_px);
+                    }
+                    return false;
                 }
                 if let Some(ClientConnection {
                     mode:
@@ -2678,6 +2836,70 @@ impl HeadlessServer {
                 // No render needed — the next iteration will initiate shutdown.
                 false
             }
+            ServerEvent::ClientStreamConnected {
+                client_id,
+                target,
+                takeover,
+                cols,
+                rows,
+                cell_width_px,
+                cell_height_px,
+                history_rows,
+                writer,
+                input,
+            } => {
+                if self.handoff_in_progress {
+                    if let Ok(message) =
+                        Self::frame_server_message(&ServerMessage::ServerShutdown {
+                            reason: Some(
+                                "live update in progress; reconnect after handoff completes"
+                                    .to_owned(),
+                            ),
+                        })
+                    {
+                        let _ = writer.control.send(message);
+                    }
+                    return false;
+                }
+                self.connect_stream_client(
+                    client_id,
+                    target,
+                    takeover,
+                    (cols, rows),
+                    crate::kitty_graphics::HostCellSize {
+                        width_px: cell_width_px,
+                        height_px: cell_height_px,
+                    },
+                    history_rows,
+                    writer,
+                    input,
+                )
+            }
+            ServerEvent::StreamResync {
+                client_id,
+                history_rows,
+            } => {
+                if history_rows != 0 {
+                    if let Some(stream) = self
+                        .clients
+                        .get_mut(&client_id)
+                        .and_then(|client| client.stream.as_mut())
+                    {
+                        stream.history_rows = history_rows;
+                    }
+                }
+                false
+            }
+            // History chunks are read from the pane's stream tee; until a
+            // terminal has one there is nothing to answer.
+            ServerEvent::StreamHistory {
+                client_id,
+                before_row,
+                rows,
+            } => {
+                debug!(client_id, before_row, rows, "stream history requested");
+                false
+            }
         }
     }
 
@@ -2694,6 +2916,7 @@ impl HeadlessServer {
             ev,
             ServerEvent::ClientConnected { .. }
                 | ServerEvent::ClientShellConnected { .. }
+                | ServerEvent::ClientStreamConnected { .. }
                 | ServerEvent::ClientShellEndpointResponseChunkReady { .. }
                 | ServerEvent::ClientDisconnected { .. }
                 | ServerEvent::ClientWriterDrained { .. }

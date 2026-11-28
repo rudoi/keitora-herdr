@@ -8333,3 +8333,363 @@ fn no_handle_internal_event_bypass_in_module() {
         bypass_lines.join("\n  ")
     );
 }
+
+struct StreamTestClient {
+    control: std::sync::mpsc::Receiver<Vec<u8>>,
+    render: std::sync::mpsc::Receiver<Vec<u8>>,
+    input: crate::server::client_transport::StreamInputSlot,
+}
+
+struct NullStreamSink;
+
+impl crate::server::client_transport::StreamInputSink for NullStreamSink {
+    fn send(&self, _data: Vec<u8>) {}
+}
+
+fn connect_stream_test_client(
+    server: &mut HeadlessServer,
+    client_id: u64,
+    target: &str,
+    takeover: bool,
+) -> StreamTestClient {
+    let (writer, control, render) = test_client_writer();
+    let input = crate::server::client_transport::StreamInputSlot::default();
+    assert!(
+        !server.handle_server_event(ServerEvent::ClientStreamConnected {
+            client_id,
+            target: target.to_owned(),
+            takeover,
+            cols: 100,
+            rows: 30,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            history_rows: 500,
+            writer,
+            input: input.clone(),
+        }),
+        "a stream connection never needs a render"
+    );
+    // Stands in for the pane's input handle so the tests can see it cleared.
+    if server.clients.contains_key(&client_id) {
+        input.set(Box::new(NullStreamSink));
+    }
+    StreamTestClient {
+        control,
+        render,
+        input,
+    }
+}
+
+fn read_stream_ended(bytes: Vec<u8>) -> protocol::StreamEndReason {
+    match read_server_message(bytes) {
+        ServerMessage::StreamEnded { reason } => reason,
+        other => panic!("expected StreamEnded, got {other:?}"),
+    }
+}
+
+fn assert_stream_controller(server: &HeadlessServer, client_id: u64, terminal_id: &str) {
+    assert!(matches!(
+        server.clients.get(&client_id).map(|client| &client.mode),
+        Some(ClientConnectionMode::TerminalStream { terminal_id: id }) if id == terminal_id
+    ));
+    assert_eq!(
+        server.terminal_attach_owners.get(terminal_id),
+        Some(&client_id)
+    );
+    let real_terminal_id = server.terminal_id_by_string(terminal_id).unwrap();
+    assert!(server
+        .app
+        .state
+        .direct_attach_resize_locks
+        .contains(&real_terminal_id));
+}
+
+// A stream connection becomes the pane's controller, resolved from a pane id
+// like a control client, with its window and cell geometry recorded.
+#[test]
+fn stream_connect_registers_controller_by_pane_target() {
+    with_terminal_session_test_server(|server, _terminal_id, terminal_id, pane_id| {
+        let client = connect_stream_test_client(server, 7, &pane_id, false);
+
+        assert_stream_controller(server, 7, &terminal_id);
+        let connection = &server.clients[&7];
+        assert_eq!(connection.terminal_size, (100, 30));
+        assert_eq!(connection.stream.as_ref().unwrap().history_rows, 500);
+        assert_eq!(
+            server
+                .runtime_for_terminal_id_string(&terminal_id)
+                .unwrap()
+                .pixel_size(),
+            Some((800, 480))
+        );
+        assert!(client.control.try_recv().is_err(), "nothing sent yet");
+    });
+}
+
+// An unknown target ends the stream with PaneNotFound and registers nothing.
+#[test]
+fn stream_connect_to_unknown_target_ends_with_pane_not_found() {
+    with_terminal_session_test_server(|server, _terminal_id, _terminal_id_string, _| {
+        let client = connect_stream_test_client(server, 7, "term_missing", false);
+
+        assert!(!server.clients.contains_key(&7));
+        assert!(server.terminal_attach_owners.is_empty());
+        assert_eq!(
+            read_stream_ended(client.control.recv().unwrap()),
+            protocol::StreamEndReason::PaneNotFound
+        );
+    });
+}
+
+// A stream connection arriving during a live handoff is told to reconnect,
+// like any other client, instead of being registered.
+#[test]
+fn stream_connect_during_handoff_is_told_to_retry() {
+    with_terminal_session_test_server(|server, _terminal_id, terminal_id, _| {
+        server.handoff_in_progress = true;
+        let client = connect_stream_test_client(server, 7, &terminal_id, false);
+
+        assert!(!server.clients.contains_key(&7));
+        assert!(matches!(
+            read_server_message(client.control.recv().unwrap()),
+            ServerMessage::ServerShutdown { reason: Some(reason) }
+                if reason.contains("live update in progress")
+        ));
+    });
+}
+
+// Attach and stream clients share one controller map: neither may take a
+// pane from the other without takeover, and with takeover each evicts the
+// other with its own end message and loses its input first.
+#[test]
+fn stream_takeover_replaces_attach_controller_and_vice_versa() {
+    with_terminal_session_test_server(|server, _terminal_id, terminal_id, _| {
+        let attach_control = connect_pending_terminal_client_with_control_rx(server, 7);
+        assert!(
+            server.handle_server_event(ServerEvent::ClientControlTerminal {
+                client_id: 7,
+                target: terminal_id.clone(),
+                takeover: false,
+            })
+        );
+
+        let refused = connect_stream_test_client(server, 8, &terminal_id, false);
+        assert!(!server.clients.contains_key(&8));
+        assert_eq!(server.terminal_attach_owners.get(&terminal_id), Some(&7));
+        assert_eq!(
+            read_server_shutdown_reason(refused.control.recv().unwrap()),
+            Some("terminal already has a controller; retry with takeover".to_owned())
+        );
+
+        let stream = connect_stream_test_client(server, 9, &terminal_id, true);
+        assert!(!server.clients.contains_key(&7));
+        assert_eq!(
+            read_server_shutdown_reason(attach_control.recv().unwrap()),
+            Some("terminal attach taken over".to_owned())
+        );
+        assert_stream_controller(server, 9, &terminal_id);
+        assert!(stream.input.is_set());
+
+        let second_stream = connect_stream_test_client(server, 10, &terminal_id, true);
+        assert!(!server.clients.contains_key(&9));
+        assert!(!stream.input.is_set(), "evicted stream must not type");
+        assert_eq!(
+            read_stream_ended(stream.control.recv().unwrap()),
+            protocol::StreamEndReason::TakenOver
+        );
+        assert_stream_controller(server, 10, &terminal_id);
+
+        connect_pending_terminal_client(server, 11);
+        assert!(
+            !server.handle_server_event(ServerEvent::ClientControlTerminal {
+                client_id: 11,
+                target: terminal_id.clone(),
+                takeover: false,
+            })
+        );
+        assert_stream_controller(server, 10, &terminal_id);
+
+        connect_pending_terminal_client(server, 12);
+        assert!(
+            server.handle_server_event(ServerEvent::ClientControlTerminal {
+                client_id: 12,
+                target: terminal_id.clone(),
+                takeover: true,
+            })
+        );
+        assert!(!server.clients.contains_key(&10));
+        assert!(
+            !second_stream.input.is_set(),
+            "evicted stream must not type"
+        );
+        assert_eq!(
+            read_stream_ended(second_stream.control.recv().unwrap()),
+            protocol::StreamEndReason::TakenOver
+        );
+        assert_eq!(server.terminal_attach_owners.get(&terminal_id), Some(&12));
+    });
+}
+
+// A lost stream connection releases the controller slot, the resize lock and
+// its input, so the pane returns to shell layout control.
+#[test]
+fn stream_disconnect_clears_ownership_locks_and_subscription() {
+    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
+        let client = connect_stream_test_client(server, 7, &terminal_id_string, false);
+        assert_stream_controller(server, 7, &terminal_id_string);
+
+        assert!(server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 7 }));
+
+        assert!(!server.clients.contains_key(&7));
+        assert!(server.terminal_attach_owners.is_empty());
+        assert!(!server
+            .app
+            .state
+            .direct_attach_resize_locks
+            .contains(&terminal_id));
+        assert!(!client.input.is_set());
+    });
+}
+
+// A graceful detach tells the stream client its stream ended because it
+// detached, then removes it.
+#[test]
+fn stream_detach_sends_stream_ended_detached() {
+    with_terminal_session_test_server(|server, _terminal_id, terminal_id, _| {
+        let client = connect_stream_test_client(server, 7, &terminal_id, false);
+
+        assert!(server.handle_server_event(ServerEvent::ClientDetach { client_id: 7 }));
+
+        assert!(!server.clients.contains_key(&7));
+        assert!(!client.input.is_set());
+        assert_eq!(
+            read_stream_ended(client.control.recv().unwrap()),
+            protocol::StreamEndReason::Detached
+        );
+    });
+}
+
+// When the pane goes away its stream client is told the pane exited instead
+// of being left on a dead stream.
+#[test]
+fn stream_pane_removal_sends_stream_ended() {
+    with_terminal_session_test_server(|server, _terminal_id, terminal_id, _| {
+        let pane_id = server.app.state.workspaces[0].tabs[0].root_pane;
+        let client = connect_stream_test_client(server, 7, &terminal_id, false);
+        server
+            .app
+            .pending_worktree_remove_runtime_exits
+            .insert(pane_id, 1);
+        server
+            .app
+            .pending_worktree_remove_runtime_restores
+            .insert(pane_id, 7);
+
+        assert!(server.handle_internal_event_with_forwarding(
+            AppEvent::WorktreeRuntimeRestoreFailed {
+                pane_id,
+                operation_id: 7,
+            }
+        ));
+
+        assert!(!server.clients.contains_key(&7));
+        assert!(!server.terminal_attach_owners.contains_key(&terminal_id));
+        assert!(!client.input.is_set());
+        assert_eq!(
+            read_stream_ended(client.control.recv().unwrap()),
+            protocol::StreamEndReason::PaneExited
+        );
+    });
+}
+
+// PTY output on a pane only a stream client views must not schedule a render
+// pass or send that client a frame.
+#[test]
+fn stream_pane_is_not_a_render_target_for_pty_output() {
+    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
+        let client = connect_stream_test_client(server, 7, &terminal_id_string, false);
+
+        let (has_app_target, direct_terminal_targets) = server.pty_render_targets();
+        assert!(!has_app_target);
+        assert!(direct_terminal_targets.is_empty());
+
+        server
+            .app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes(b"hello from the pane\r\n");
+        server.render_and_stream();
+        assert!(
+            client.render.try_recv().is_err(),
+            "no frame for a stream client"
+        );
+    });
+}
+
+// A stream client's resize resizes the pane but needs no render: the client
+// learns the applied size from the stream.
+#[test]
+fn stream_resize_resizes_runtime_without_render() {
+    with_terminal_session_test_server(|server, _terminal_id, terminal_id, _| {
+        let _client = connect_stream_test_client(server, 7, &terminal_id, false);
+
+        assert!(!server.handle_server_event(ServerEvent::ClientResize {
+            client_id: 7,
+            cols: 120,
+            rows: 40,
+            cell_width_px: 10,
+            cell_height_px: 20,
+            pixel_mouse: false,
+        }));
+
+        assert_eq!(server.clients[&7].terminal_size, (120, 40));
+        assert_eq!(
+            server.clients[&7].cell_size,
+            crate::kitty_graphics::HostCellSize {
+                width_px: 10,
+                height_px: 20,
+            }
+        );
+        let runtime = server.runtime_for_terminal_id_string(&terminal_id).unwrap();
+        assert_eq!(runtime.current_size(), (40, 120));
+        assert_eq!(runtime.pixel_size(), Some((1200, 800)));
+    });
+}
+
+// Connecting runs the pending agent resume before the runtime is looked up:
+// here the saved directory is gone, so the resume is consumed (with a restore
+// error) and, with still no runtime, the stream ends with PaneNotFound.
+#[test]
+fn stream_connect_resumes_pending_agent_before_subscribe() {
+    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
+        if let Some(runtime) = server.app.terminal_runtimes.remove(&terminal_id) {
+            runtime.shutdown();
+        }
+        let terminal = server.app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.cwd =
+            std::env::temp_dir().join(format!("herdr-stream-missing-cwd-{}", std::process::id()));
+        terminal.pending_agent_resume_plan = Some(crate::agent_resume::AgentResumePlan {
+            agent: "codex".into(),
+            argv: vec!["codex".into(), "resume".into()],
+            dedupe_key: "herdr:codex\0codex\0Id\0codex-session".into(),
+        });
+
+        let client = connect_stream_test_client(server, 7, &terminal_id_string, false);
+
+        let terminal = &server.app.state.terminals[&terminal_id];
+        assert!(terminal.pending_agent_resume_plan.is_none(), "resume ran");
+        assert!(terminal.restore_error.is_some());
+        assert!(!server.clients.contains_key(&7));
+        assert!(server.terminal_attach_owners.is_empty());
+        assert!(!server
+            .app
+            .state
+            .direct_attach_resize_locks
+            .contains(&terminal_id));
+        assert_eq!(
+            read_stream_ended(client.control.recv().unwrap()),
+            protocol::StreamEndReason::PaneNotFound
+        );
+    });
+}

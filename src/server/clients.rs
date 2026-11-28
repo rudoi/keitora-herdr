@@ -5,15 +5,32 @@ use crate::protocol::{
     ClientKeyCode, ClientKeyKind, ClientMouseButton, ClientMouseKind, ClientPaneInputEvent,
     RenderEncoding,
 };
-use crate::server::client_transport::ClientWriter;
+use crate::server::client_transport::{ClientWriter, StreamInputSlot};
 use crate::server::render_stream::ClientRenderState;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClientConnectionMode {
     ClientShell,
     TerminalPending,
-    TerminalAttach { terminal_id: String },
-    TerminalObserve { terminal_id: String },
+    TerminalAttach {
+        terminal_id: String,
+    },
+    TerminalObserve {
+        terminal_id: String,
+    },
+    /// Controller of one terminal that receives its raw byte stream, never frames.
+    TerminalStream {
+        terminal_id: String,
+    },
+}
+
+/// Per-connection state of a byte stream client.
+#[derive(Debug, Clone)]
+pub(crate) struct StreamClientState {
+    /// History window in rows, clamped to `STREAM_HISTORY_ROWS_MAX`.
+    pub(crate) history_rows: u16,
+    /// Shared with the client's read loop; cleared before the stream ends.
+    pub(crate) input: StreamInputSlot,
 }
 
 pub(crate) type RenderTarget = (
@@ -194,6 +211,8 @@ pub(crate) struct ClientConnection {
     pub(crate) shell_uses_endpoint_keybindings: bool,
     /// Channels for sending framed ServerMessage data to the client writer thread.
     pub(crate) writer: Option<ClientWriter>,
+    /// Set only for `TerminalStream` connections.
+    pub(crate) stream: Option<StreamClientState>,
 }
 
 impl ClientConnection {
@@ -256,6 +275,7 @@ impl ClientConnection {
             shell_deferred_navigation_response: None,
             shell_uses_endpoint_keybindings: false,
             writer,
+            stream: None,
         }
     }
 
@@ -493,6 +513,9 @@ pub(crate) fn terminal_stream_client_ids(
             }
             | ClientConnectionMode::TerminalObserve {
                 terminal_id: attached,
+            }
+            | ClientConnectionMode::TerminalStream {
+                terminal_id: attached,
             } if attached == terminal_id => Some(client_id),
             _ => None,
         })
@@ -503,6 +526,8 @@ pub(crate) fn render_targets(
     clients: &HashMap<u64, ClientConnection>,
     foreground_client_id: Option<u64>,
 ) -> Vec<RenderTarget> {
+    // Byte stream clients are left out on purpose: they get the pane's bytes,
+    // never a rendered frame.
     let mut targets: Vec<RenderTarget> = clients
         .iter()
         .filter(|(_, client)| {
@@ -541,6 +566,87 @@ mod tests {
             crate::protocol::RenderEncoding::SemanticFrame,
             None,
         )
+    }
+
+    fn terminal_client(mode: ClientConnectionMode, encoding: RenderEncoding) -> ClientConnection {
+        let (control_tx, _control_rx) = std::sync::mpsc::channel();
+        let (render_tx, _render_rx) = std::sync::mpsc::sync_channel(1);
+        ClientConnection::new_with_mode(
+            mode,
+            (80, 24),
+            crate::kitty_graphics::HostCellSize::default(),
+            1,
+            encoding,
+            Some(ClientWriter::test_channel(control_tx, render_tx)),
+        )
+    }
+
+    // A byte stream client must never be rendered to, or every pane it views
+    // would pay for a full render pass the client never reads.
+    #[test]
+    fn render_targets_excludes_terminal_stream_clients() {
+        let mut clients = HashMap::new();
+        clients.insert(
+            1,
+            terminal_client(
+                ClientConnectionMode::TerminalAttach {
+                    terminal_id: "t1".into(),
+                },
+                RenderEncoding::TerminalAnsi,
+            ),
+        );
+        clients.insert(
+            2,
+            terminal_client(
+                ClientConnectionMode::TerminalStream {
+                    terminal_id: "t2".into(),
+                },
+                RenderEncoding::ByteStream,
+            ),
+        );
+        clients.insert(
+            3,
+            terminal_client(
+                ClientConnectionMode::TerminalObserve {
+                    terminal_id: "t2".into(),
+                },
+                RenderEncoding::TerminalAnsi,
+            ),
+        );
+
+        let targets: Vec<u64> = render_targets(&clients, Some(2))
+            .into_iter()
+            .map(|(client_id, ..)| client_id)
+            .collect();
+        assert_eq!(targets, vec![1, 3]);
+    }
+
+    // Pane removal reaches stream clients through this list, so they get told
+    // their stream ended instead of waiting on a dead pane.
+    #[test]
+    fn terminal_stream_client_ids_includes_stream_clients() {
+        let mut clients = HashMap::new();
+        clients.insert(
+            1,
+            terminal_client(
+                ClientConnectionMode::TerminalStream {
+                    terminal_id: "t1".into(),
+                },
+                RenderEncoding::ByteStream,
+            ),
+        );
+        clients.insert(
+            2,
+            terminal_client(
+                ClientConnectionMode::TerminalStream {
+                    terminal_id: "t2".into(),
+                },
+                RenderEncoding::ByteStream,
+            ),
+        );
+        clients.insert(3, shell_client());
+
+        assert_eq!(terminal_stream_client_ids(&clients, "t1"), vec![1]);
     }
 
     #[test]
