@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream subscription plumbing on the terminal runtime.
 use std::sync::Arc;
 
 use crate::render_signal::RenderSignal;
@@ -276,6 +277,32 @@ impl TerminalRuntime {
 
     pub fn clear_screen(&self) -> Result<(), String> {
         self.0.clear_screen()
+    }
+
+    pub(crate) fn stream_subscribe(
+        &self,
+        client_id: u64,
+        lane: Box<dyn crate::pane::stream::StreamLane>,
+        history_rows: u16,
+    ) -> Result<(), crate::pane::StreamSnapshotError> {
+        self.0.stream_subscribe(client_id, lane, history_rows)
+    }
+
+    pub(crate) fn stream_unsubscribe(&self, client_id: u64) -> bool {
+        self.0.stream_unsubscribe(client_id)
+    }
+
+    pub(crate) fn stream_resnapshot(
+        &self,
+        client_id: u64,
+        history_rows: u16,
+        reason: crate::protocol::StreamSnapshotReason,
+    ) -> Result<bool, crate::pane::StreamSnapshotError> {
+        self.0.stream_resnapshot(client_id, history_rows, reason)
+    }
+
+    pub(crate) fn stream_history_chunk(&self, client_id: u64, before_row: u64, rows: u16) -> bool {
+        self.0.stream_history_chunk(client_id, before_row, rows)
     }
 
     pub fn set_scroll_offset_from_bottom(&self, lines: usize) {

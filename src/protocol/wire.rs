@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): appended byte stream messages.
 //! Wire protocol for herdr server/client communication.
 //!
 //! Defines the message types, framing, version negotiation, and safety
@@ -38,17 +39,14 @@ pub const STREAM_HISTORY_ROWS_MAX: u16 = 10_000;
 
 /// Most history rows one `StreamHistoryChunk` carries. A request is further
 /// clamped to `STREAM_SNAPSHOT_CELL_BUDGET / cols` at wide sizes.
-#[cfg_attr(not(test), allow(dead_code))] // read by the snapshot and chunk builders
 pub const STREAM_HISTORY_CHUNK_ROWS_MAX: u16 = 500;
 
 /// Cells one lock-held snapshot or history-chunk build may format. The screen
 /// is always sent whole; history rows fill what the screen leaves of the budget.
-#[cfg_attr(not(test), allow(dead_code))] // read by the snapshot and chunk builders
 pub const STREAM_SNAPSHOT_CELL_BUDGET: usize = 150_000;
 
 /// Largest encoded snapshot replay, kept below `MAX_FRAME_SIZE`. A larger build
 /// is retried with half the history rows, down to none.
-#[cfg_attr(not(test), allow(dead_code))] // read by the snapshot builder
 pub const STREAM_SNAPSHOT_MAX_BYTES: usize = 1_500_000;
 
 /// Length of the u32 little-endian length prefix in bytes.

@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream subscription and resync tests.
 use super::*;
 
 mod event_fairness;
@@ -8538,6 +8539,9 @@ fn stream_disconnect_clears_ownership_locks_and_subscription() {
         let client = connect_stream_test_client(server, 7, &terminal_id_string, false);
         assert_stream_controller(server, 7, &terminal_id_string);
 
+        let lane = server.clients[&7].stream.as_ref().unwrap().lane.clone();
+        lane.drain();
+
         assert!(server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 7 }));
 
         assert!(!server.clients.contains_key(&7));
@@ -8548,6 +8552,96 @@ fn stream_disconnect_clears_ownership_locks_and_subscription() {
             .direct_attach_resize_locks
             .contains(&terminal_id));
         assert!(!client.input.is_set());
+        server
+            .app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes(b"after the client left\r\n");
+        assert!(lane.drain().is_empty(), "the pane no longer streams to it");
+    });
+}
+
+// Connecting resizes the pane to the client first, then subscribes, so the
+// first thing queued is a Snapshot at the applied size (no resize event ahead
+// of it), followed by bytes from exactly its offset.
+#[test]
+fn stream_connect_subscribes_after_resize_and_sends_snapshot_first() {
+    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
+        let runtime = server.app.terminal_runtimes.get(&terminal_id).unwrap();
+        runtime.test_process_pty_bytes(b"before connect\r\n");
+        assert_ne!(runtime.current_size(), (30, 100));
+
+        let _client = connect_stream_test_client(server, 7, &terminal_id_string, false);
+        let lane = server.clients[&7].stream.as_ref().unwrap().lane.clone();
+        server
+            .app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .test_process_pty_bytes(b"after connect");
+
+        let items = lane.drain();
+        let crate::pane::stream::StreamLaneItem::Snapshot(snapshot) = &items[0] else {
+            panic!("expected a Snapshot first, got {items:?}");
+        };
+        assert_eq!(snapshot.reason, protocol::StreamSnapshotReason::Subscribe);
+        assert_eq!((snapshot.cols, snapshot.rows), (100, 30));
+        let protocol::StreamSnapshotPayload::VtReplay { state, ansi } = &snapshot.payload;
+        assert_eq!((state.cell_width_px, state.cell_height_px), (8, 16));
+        assert_eq!(state.window_rows, 500);
+        assert!(String::from_utf8_lossy(ansi).contains("before connect"));
+        assert_eq!(
+            items[1..],
+            [crate::pane::stream::StreamLaneItem::Bytes {
+                offset: snapshot.offset,
+                bytes: bytes::Bytes::from_static(b"after connect"),
+            }]
+        );
+    });
+}
+
+// A client's snapshot request replaces what is queued with a fresh Snapshot
+// at the current offset, and a history request answers with a chunk.
+#[test]
+fn stream_resync_and_history_requests_reach_the_pane() {
+    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
+        server.app.terminal_runtimes.insert(
+            terminal_id.clone(),
+            crate::terminal::TerminalRuntime::test_with_scrollback_bytes(80, 24, 10_000_000, b""),
+        );
+        let _client = connect_stream_test_client(server, 7, &terminal_id_string, false);
+        let lane = server.clients[&7].stream.as_ref().unwrap().lane.clone();
+        let runtime = server.app.terminal_runtimes.get(&terminal_id).unwrap();
+        for i in 0..200 {
+            runtime.test_process_pty_bytes(format!("history {i}\r\n").as_bytes());
+        }
+        lane.drain();
+
+        assert!(!server.handle_server_event(ServerEvent::StreamResync {
+            client_id: 7,
+            history_rows: 50,
+        }));
+        assert_eq!(server.clients[&7].stream.as_ref().unwrap().history_rows, 50);
+        let items = lane.drain();
+        let [crate::pane::stream::StreamLaneItem::Snapshot(snapshot)] = &items[..] else {
+            panic!("expected exactly one Snapshot, got {items:?}");
+        };
+        assert_eq!(snapshot.reason, protocol::StreamSnapshotReason::Requested);
+        let protocol::StreamSnapshotPayload::VtReplay { state, .. } = &snapshot.payload;
+        assert_eq!((state.window_rows, state.history_rows_sent), (50, 50));
+
+        assert!(!server.handle_server_event(ServerEvent::StreamHistory {
+            client_id: 7,
+            before_row: state.history_first_row,
+            rows: 20,
+        }));
+        let items = lane.drain();
+        let [crate::pane::stream::StreamLaneItem::HistoryChunk(chunk)] = &items[..] else {
+            panic!("expected one history chunk, got {items:?}");
+        };
+        assert_eq!(chunk.rows, 20);
+        assert_eq!(chunk.before_row, state.history_first_row);
     });
 }
 

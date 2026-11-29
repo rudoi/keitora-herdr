@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream client registration, subscription and resync.
 //! Headless server mode — runs the herdr event loop without a real terminal.
 //!
 //! The server:
@@ -970,6 +971,11 @@ impl HeadlessServer {
             crate::server::clipboard_image::remove_files(removed.staged_clipboard_files);
             if let Some(stream) = &removed.stream {
                 stream.input.clear();
+            }
+            if let ClientConnectionMode::TerminalStream { terminal_id } = &removed.mode {
+                if let Some(runtime) = self.runtime_for_terminal_id_string(terminal_id) {
+                    runtime.stream_unsubscribe(client_id);
+                }
             }
             if let ClientConnectionMode::TerminalAttach { terminal_id }
             | ClientConnectionMode::TerminalStream { terminal_id } = removed.mode
@@ -1954,9 +1960,11 @@ impl HeadlessServer {
             protocol::RenderEncoding::ByteStream,
             Some(writer),
         );
+        let lane = crate::pane::stream::StreamSink::default();
         connection.stream = Some(crate::server::clients::StreamClientState {
             history_rows,
             input,
+            lane: lane.clone(),
         });
         self.clients.insert(client_id, connection);
         self.terminal_attach_owners
@@ -1977,7 +1985,62 @@ impl HeadlessServer {
             return false;
         };
         runtime.resize(rows, cols, cell_size.width_px, cell_size.height_px);
+        // Subscribing after the resize puts the applied size in the Snapshot;
+        // the resize event went only to earlier subscribers.
+        if let Err(err) = runtime.stream_subscribe(client_id, Box::new(lane), history_rows) {
+            let reason = match err {
+                crate::pane::StreamSnapshotError::TooLarge => {
+                    protocol::StreamEndReason::SnapshotTooLarge
+                }
+                crate::pane::StreamSnapshotError::Unavailable => {
+                    protocol::StreamEndReason::PaneNotFound
+                }
+            };
+            self.end_byte_stream(client_id, reason);
+            self.remove_client_and_resize_if_needed(client_id);
+        }
         false
+    }
+
+    /// Sends `client_id` a fresh Snapshot, replacing what is queued for it. A
+    /// Snapshot that cannot be built ends the stream.
+    fn resnapshot_stream_client(&mut self, client_id: u64, history_rows: u16) {
+        let Some(ClientConnectionMode::TerminalStream { terminal_id }) = self
+            .clients
+            .get(&client_id)
+            .map(|client| client.mode.clone())
+        else {
+            return;
+        };
+        if history_rows != 0 {
+            if let Some(stream) = self
+                .clients
+                .get_mut(&client_id)
+                .and_then(|client| client.stream.as_mut())
+            {
+                stream.history_rows = history_rows;
+            }
+        }
+        let Some(runtime) = self.runtime_for_terminal_id_string(&terminal_id) else {
+            return;
+        };
+        let result = runtime.stream_resnapshot(
+            client_id,
+            history_rows,
+            protocol::StreamSnapshotReason::Requested,
+        );
+        if let Err(err) = result {
+            let reason = match err {
+                crate::pane::StreamSnapshotError::TooLarge => {
+                    protocol::StreamEndReason::SnapshotTooLarge
+                }
+                crate::pane::StreamSnapshotError::Unavailable => {
+                    protocol::StreamEndReason::PaneNotFound
+                }
+            };
+            self.end_byte_stream(client_id, reason);
+            self.remove_client_and_resize_if_needed(client_id);
+        }
     }
 
     fn client_is_pending_terminal_mode(&self, client_id: u64) -> bool {
@@ -2879,25 +2942,21 @@ impl HeadlessServer {
                 client_id,
                 history_rows,
             } => {
-                if history_rows != 0 {
-                    if let Some(stream) = self
-                        .clients
-                        .get_mut(&client_id)
-                        .and_then(|client| client.stream.as_mut())
-                    {
-                        stream.history_rows = history_rows;
-                    }
-                }
+                self.resnapshot_stream_client(client_id, history_rows);
                 false
             }
-            // History chunks are read from the pane's stream tee; until a
-            // terminal has one there is nothing to answer.
             ServerEvent::StreamHistory {
                 client_id,
                 before_row,
                 rows,
             } => {
-                debug!(client_id, before_row, rows, "stream history requested");
+                if let Some(ClientConnectionMode::TerminalStream { terminal_id }) =
+                    self.clients.get(&client_id).map(|client| &client.mode)
+                {
+                    if let Some(runtime) = self.runtime_for_terminal_id_string(terminal_id) {
+                        runtime.stream_history_chunk(client_id, before_row, rows);
+                    }
+                }
                 false
             }
         }

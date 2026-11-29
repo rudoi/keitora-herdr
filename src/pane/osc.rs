@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): host theme writes return their bytes for the stream tee.
 use std::path::PathBuf;
 
 use tracing::info;
@@ -768,46 +769,52 @@ pub(super) fn should_restore_host_terminal_theme(
         && foreground_job_is_shell(foreground_job, shell_pid)
 }
 
+/// Writes the host theme's default colors into the VT and returns the bytes
+/// written, so the caller can mirror them to the stream tee.
 pub(super) fn write_host_terminal_theme(
     terminal: &mut crate::ghostty::Terminal,
     theme: crate::terminal_theme::TerminalTheme,
-) {
-    write_host_terminal_theme_selective(terminal, theme, true, true);
+) -> Vec<u8> {
+    write_host_terminal_theme_selective(terminal, theme, true, true)
 }
 
+/// Like `write_host_terminal_theme`, for the selected colors only.
 pub(super) fn write_host_terminal_theme_selective(
     terminal: &mut crate::ghostty::Terminal,
     theme: crate::terminal_theme::TerminalTheme,
     foreground: bool,
     background: bool,
-) {
+) -> Vec<u8> {
+    let mut written = Vec::new();
     if foreground {
-        write_host_default_color(
+        written.extend(write_host_default_color(
             terminal,
             crate::terminal_theme::DefaultColorKind::Foreground,
             theme.foreground,
-        );
+        ));
     }
     if background {
-        write_host_default_color(
+        written.extend(write_host_default_color(
             terminal,
             crate::terminal_theme::DefaultColorKind::Background,
             theme.background,
-        );
+        ));
     }
+    written
 }
 
 fn write_host_default_color(
     terminal: &mut crate::ghostty::Terminal,
     kind: crate::terminal_theme::DefaultColorKind,
     color: Option<crate::terminal_theme::RgbColor>,
-) {
+) -> Vec<u8> {
     let sequence = if let Some(color) = color {
         crate::terminal_theme::osc_set_default_color_sequence(kind, color)
     } else {
         crate::terminal_theme::osc_reset_default_color_sequence(kind).to_string()
     };
     terminal.write(sequence.as_bytes());
+    sequence.into_bytes()
 }
 
 pub(super) fn restore_host_terminal_theme_if_needed(
@@ -831,7 +838,8 @@ pub(super) fn restore_host_terminal_theme_if_needed(
     core.transient_default_color_owner_pgid = None;
     core.child_default_foreground_changed = false;
     core.child_default_background_changed = false;
-    write_host_terminal_theme(&mut core.terminal, core.host_terminal_theme);
+    let written = write_host_terminal_theme(&mut core.terminal, core.host_terminal_theme);
+    core.tee_bytes(&written);
     info!(
         pane = pane_id.raw(),
         owner_pgid, "restored host terminal default colors after transient override"

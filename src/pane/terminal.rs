@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): tee VT input to byte stream subscribers and build replayable snapshots.
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,8 @@ use crate::protocol::CellData;
 
 #[cfg(test)]
 mod migration_tests;
+#[cfg(test)]
+mod stream_tests;
 #[cfg(windows)]
 mod windows_recent_fallback;
 
@@ -218,6 +221,193 @@ pub(crate) struct GhosttyPaneCore {
     decscusr_tracker: DecscusrTracker,
     cursor_settle_state: CursorPositionSettleState,
     windows_powershell_prompt_cwd_reporting: bool,
+    /// Mirrors every VT mutation to byte stream subscribers, under this lock.
+    pub stream: super::stream::StreamTee,
+}
+
+/// DEC private modes a Snapshot's state record reports.
+const STREAM_SNAPSHOT_MODES: [u16; 17] = [
+    1, 6, 7, 9, 25, 1000, 1002, 1003, 1004, 1005, 1006, 1007, 1016, 2004, 2026, 2027, 2031,
+];
+
+/// Why a Snapshot could not be built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamSnapshotError {
+    /// Even with no history the replay exceeds the size cap.
+    TooLarge,
+    /// The pane's terminal could not be read.
+    Unavailable,
+}
+
+impl From<crate::ghostty::Error> for StreamSnapshotError {
+    fn from(_: crate::ghostty::Error) -> Self {
+        Self::Unavailable
+    }
+}
+
+/// Builds a Snapshot at the tee's current offset. The replay carries the
+/// screen whole plus as many of the window's history rows as the cell budget
+/// allows, halved until the replay fits `max_bytes`. Returns the Snapshot and
+/// whether it omits the primary screen.
+fn build_stream_snapshot(
+    core: &mut GhosttyPaneCore,
+    reason: crate::protocol::StreamSnapshotReason,
+    window: u16,
+    max_bytes: usize,
+) -> Result<(crate::protocol::StreamSnapshot, bool), StreamSnapshotError> {
+    core.stream.sync_history(&core.terminal);
+    let cols = core.terminal.cols()?;
+    let rows = core.terminal.rows()?;
+    let alternate_screen =
+        core.terminal.active_screen()? == crate::ghostty::ActiveScreen::Alternate;
+    let total_rows = core.terminal.total_rows()?;
+    let retained_history = if alternate_screen {
+        0
+    } else {
+        total_rows.saturating_sub(usize::from(rows))
+    };
+    let mut history_rows =
+        super::stream::snapshot_history_rows(window, cols, rows).min(retained_history);
+    let ansi = loop {
+        let ansi = core.terminal.read_ansi_snapshot(history_rows)?;
+        if ansi.len() <= max_bytes {
+            break ansi;
+        }
+        if history_rows == 0 {
+            return Err(StreamSnapshotError::TooLarge);
+        }
+        history_rows /= 2;
+    };
+
+    let oldest_row = core.stream.evicted_rows();
+    // Screen row y is absolute history row `oldest_row + y`. The alternate
+    // screen carries no history, so it reports the oldest row.
+    let history_first_row = if alternate_screen {
+        oldest_row
+    } else {
+        oldest_row + total_rows.saturating_sub(usize::from(rows) + history_rows) as u64
+    };
+    let modes = STREAM_SNAPSHOT_MODES
+        .iter()
+        .filter_map(|&mode| Some((mode, core.terminal.mode_get(mode).ok()?)))
+        .collect();
+    let cursor_color = cursor_color_query_color(core).map(|color| [color.r, color.g, color.b]);
+    let GhosttyPaneCore {
+        terminal,
+        render_state,
+        stream,
+        ..
+    } = core;
+    render_state.update(terminal)?;
+    let cursor = render_state.cursor()?;
+    let palette = render_state
+        .colors()?
+        .palette
+        .iter()
+        .map(|color| [color.r, color.g, color.b])
+        .collect();
+    let rgb = |color: Option<crate::ghostty::RgbColor>| color.map(|c| [c.r, c.g, c.b]);
+    let state = crate::protocol::StreamStateRecord {
+        cols,
+        rows,
+        cell_width_px: terminal.width_px().unwrap_or(0) / u32::from(cols.max(1)),
+        cell_height_px: terminal.height_px().unwrap_or(0) / u32::from(rows.max(1)),
+        alternate_screen,
+        primary_omitted: alternate_screen,
+        // Active-area coordinates, which is what the replay rebuilds; the
+        // server's viewport may be scrolled.
+        cursor_x: terminal.cursor_x()?,
+        cursor_y: terminal.cursor_y()?,
+        cursor_visible: cursor.visible,
+        cursor_blinking: cursor.blinking,
+        cursor_style: decscusr_cursor_shape(cursor.visual_style, cursor.blinking),
+        modes,
+        kitty_keyboard_flags: terminal.kitty_keyboard_flags().unwrap_or(0),
+        modify_other_keys: terminal.modify_other_keys_enabled().unwrap_or(false),
+        default_fg: rgb(terminal.effective_foreground_color().ok().flatten()),
+        default_bg: rgb(terminal.effective_background_color().ok().flatten()),
+        cursor_color,
+        palette,
+        history_first_row,
+        oldest_row,
+        history_epoch: stream.history_epoch(),
+        history_rows_sent: u16::try_from(history_rows).unwrap_or(u16::MAX),
+        window_rows: window,
+    };
+    Ok((
+        crate::protocol::StreamSnapshot {
+            offset: stream.offset(),
+            reason,
+            cols,
+            rows,
+            payload: crate::protocol::StreamSnapshotPayload::VtReplay { ansi, state },
+        },
+        alternate_screen,
+    ))
+}
+
+/// Builds the history chunk of at most `rows` rows just above absolute row
+/// `before_row`, clamped to the chunk size, the retained history and the frame
+/// size cap. Empty while the alternate screen is active.
+fn build_stream_history_chunk(
+    core: &mut GhosttyPaneCore,
+    before_row: u64,
+    rows: u16,
+    max_bytes: usize,
+) -> Result<super::stream::StreamHistoryChunk, StreamSnapshotError> {
+    core.stream.sync_history(&core.terminal);
+    let oldest_row = core.stream.evicted_rows();
+    let history_epoch = core.stream.history_epoch();
+    let empty = |before_row: u64| super::stream::StreamHistoryChunk {
+        before_row,
+        first_row: before_row,
+        oldest_row,
+        history_epoch,
+        rows: 0,
+        ansi: Vec::new(),
+    };
+    if core.terminal.active_screen()? == crate::ghostty::ActiveScreen::Alternate {
+        return Ok(empty(before_row));
+    }
+    let cols = core.terminal.cols()?;
+    let screen_rows = usize::from(core.terminal.rows()?);
+    let history_end = oldest_row + core.terminal.total_rows()?.saturating_sub(screen_rows) as u64;
+    let wanted = usize::from(rows).min(super::stream::history_chunk_rows(cols));
+    let (mut first, before) =
+        super::stream::history_chunk_range(before_row, wanted, oldest_row, history_end);
+    loop {
+        let count = (before - first) as usize;
+        if count == 0 {
+            return Ok(empty(before));
+        }
+        let ansi = core
+            .terminal
+            .read_ansi_rows((first - oldest_row) as usize, count)?;
+        if ansi.len() <= max_bytes {
+            return Ok(super::stream::StreamHistoryChunk {
+                before_row: before,
+                first_row: first,
+                oldest_row,
+                history_epoch,
+                rows: u16::try_from(count).unwrap_or(u16::MAX),
+                ansi,
+            });
+        }
+        // Keep the rows nearest `before_row`; the client asks again for the rest.
+        first = before - (count / 2) as u64;
+    }
+}
+
+impl GhosttyPaneCore {
+    /// Mirrors bytes just written into the VT to the stream tee.
+    pub(super) fn tee_bytes(&mut self, bytes: &[u8]) {
+        self.stream.push_bytes(&self.terminal, bytes);
+    }
+
+    /// Like `tee_bytes`, for writes made while seeding the pane.
+    fn tee_seed_bytes(&mut self, bytes: &[u8]) {
+        self.stream.push_seed_bytes(&self.terminal, bytes);
+    }
 }
 
 pub(crate) struct PaneTerminal {
@@ -265,6 +455,34 @@ impl PaneTerminal {
 
     pub fn clear_screen(&self) -> Result<(), String> {
         self.ghostty.clear_screen()
+    }
+
+    pub(crate) fn stream_subscribe(
+        &self,
+        client_id: u64,
+        lane: Box<dyn super::stream::StreamLane>,
+        history_rows: u16,
+    ) -> Result<(), StreamSnapshotError> {
+        self.ghostty.stream_subscribe(client_id, lane, history_rows)
+    }
+
+    pub(crate) fn stream_unsubscribe(&self, client_id: u64) -> bool {
+        self.ghostty.stream_unsubscribe(client_id)
+    }
+
+    pub(crate) fn stream_resnapshot(
+        &self,
+        client_id: u64,
+        history_rows: u16,
+        reason: crate::protocol::StreamSnapshotReason,
+    ) -> Result<bool, StreamSnapshotError> {
+        self.ghostty
+            .stream_resnapshot(client_id, history_rows, reason)
+    }
+
+    pub(crate) fn stream_history_chunk(&self, client_id: u64, before_row: u64, rows: u16) -> bool {
+        self.ghostty
+            .stream_history_chunk(client_id, before_row, rows)
     }
 
     pub fn set_scroll_offset_from_bottom(&self, lines: usize) {
@@ -1204,6 +1422,7 @@ impl GhosttyPaneTerminal {
                 decscusr_tracker: DecscusrTracker::default(),
                 cursor_settle_state: CursorPositionSettleState::default(),
                 windows_powershell_prompt_cwd_reporting: false,
+                stream: super::stream::StreamTee::default(),
             }),
             key_encoder: Mutex::new(key_encoder),
             pending_pty_responses,
@@ -1237,14 +1456,23 @@ impl GhosttyPaneTerminal {
             }
             if let Err(err) = core.terminal.set_default_palette(&palette) {
                 debug!(err = %err, "failed to apply host terminal palette");
+            } else {
+                core.stream
+                    .push_event(crate::protocol::StreamEvent::DefaultPalette {
+                        palette: palette
+                            .iter()
+                            .map(|color| [color.r, color.g, color.b])
+                            .collect(),
+                    });
             }
 
-            write_host_terminal_theme_selective(
+            let written = write_host_terminal_theme_selective(
                 &mut core.terminal,
                 theme,
                 foreground_unowned,
                 background_unowned,
             );
+            core.tee_bytes(&written);
         }
     }
 
@@ -1258,6 +1486,10 @@ impl GhosttyPaneTerminal {
             crate::terminal_theme::HostAppearance::Light => crate::ghostty::ColorScheme::Light,
         });
         let previous = core.terminal.set_color_scheme(color_scheme);
+        core.stream
+            .push_event(crate::protocol::StreamEvent::ColorScheme {
+                light: color_scheme.map(|scheme| scheme == crate::ghostty::ColorScheme::Light),
+            });
 
         let transitioned = matches!(
             (previous, color_scheme),
@@ -1516,6 +1748,7 @@ impl GhosttyPaneTerminal {
                 let prefix_end = end_offset.saturating_sub(1).max(written);
                 if prefix_end > written {
                     core.terminal.write(&bytes[written..prefix_end]);
+                    core.tee_bytes(&bytes[written..prefix_end]);
                     terminal_responses.extend(self.drain_pending_pty_responses());
                     written = prefix_end;
                 }
@@ -1523,6 +1756,7 @@ impl GhosttyPaneTerminal {
             let mut libghostty_responses = Vec::new();
             if end_offset > written {
                 core.terminal.write(&bytes[written..end_offset]);
+                core.tee_bytes(&bytes[written..end_offset]);
                 libghostty_responses = self.drain_pending_pty_responses();
                 written = end_offset;
             }
@@ -1554,6 +1788,7 @@ impl GhosttyPaneTerminal {
 
         if written < bytes.len() {
             core.terminal.write(&bytes[written..]);
+            core.tee_bytes(&bytes[written..]);
             let mut libghostty_responses = self.drain_pending_pty_responses();
             if let Some(event) = in_progress_default_color_event {
                 if default_color_event_response(core, event).is_some() {
@@ -1584,6 +1819,7 @@ impl GhosttyPaneTerminal {
         };
         core.kitty_keyboard.observe(ansi.as_bytes());
         core.terminal.write(ansi.as_bytes());
+        core.tee_seed_bytes(ansi.as_bytes());
         #[cfg(windows)]
         windows_recent_fallback::update(&mut core);
         if let Ok(mut key_encoder) = self.key_encoder.lock() {
@@ -1598,31 +1834,37 @@ impl GhosttyPaneTerminal {
         };
 
         if input_state.alternate_screen {
-            core.terminal.write(b"\x1b[?1049h");
+            seed_write(&mut core, b"\x1b[?1049h");
         }
-        let _ = core.terminal.mode_set(
-            crate::ghostty::MODE_APPLICATION_CURSOR_KEYS,
-            input_state.application_cursor,
-        );
-        let _ = core.terminal.mode_set(
-            crate::ghostty::MODE_BRACKETED_PASTE,
-            input_state.bracketed_paste,
-        );
-        let _ = core.terminal.mode_set(
-            crate::ghostty::MODE_FOCUS_EVENT,
-            input_state.focus_reporting,
-        );
-        let _ = core.terminal.mode_set(
-            crate::ghostty::MODE_MOUSE_ALTERNATE_SCROLL,
-            input_state.mouse_alternate_scroll,
-        );
-        let _ = core.terminal.mode_set(
-            crate::ghostty::MODE_COLOR_SCHEME_REPORT,
-            input_state.color_scheme_reporting,
-        );
+        for (mode, enabled) in [
+            (
+                crate::ghostty::MODE_APPLICATION_CURSOR_KEYS,
+                input_state.application_cursor,
+            ),
+            (
+                crate::ghostty::MODE_BRACKETED_PASTE,
+                input_state.bracketed_paste,
+            ),
+            (
+                crate::ghostty::MODE_FOCUS_EVENT,
+                input_state.focus_reporting,
+            ),
+            (
+                crate::ghostty::MODE_MOUSE_ALTERNATE_SCROLL,
+                input_state.mouse_alternate_scroll,
+            ),
+            (
+                crate::ghostty::MODE_COLOR_SCHEME_REPORT,
+                input_state.color_scheme_reporting,
+            ),
+        ] {
+            if core.terminal.mode_set(mode, enabled).is_ok() {
+                core.stream
+                    .push_seed_event(crate::protocol::StreamEvent::Mode { mode, enabled });
+            }
+        }
 
-        core.terminal
-            .write(b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
+        seed_write(&mut core, b"\x1b[?9l\x1b[?1000l\x1b[?1002l\x1b[?1003l");
         let mouse_mode_ansi: Option<&[u8]> = match input_state.mouse_protocol_mode {
             crate::input::MouseProtocolMode::None => None,
             crate::input::MouseProtocolMode::Press => Some(b"\x1b[?9h"),
@@ -1631,10 +1873,10 @@ impl GhosttyPaneTerminal {
             crate::input::MouseProtocolMode::AnyMotion => Some(b"\x1b[?1003h"),
         };
         if let Some(ansi) = mouse_mode_ansi {
-            core.terminal.write(ansi);
+            seed_write(&mut core, ansi);
         }
 
-        core.terminal.write(b"\x1b[?1005l\x1b[?1006l\x1b[?1016l");
+        seed_write(&mut core, b"\x1b[?1005l\x1b[?1006l\x1b[?1016l");
         let mouse_encoding_ansi: Option<&[u8]> = match input_state.mouse_protocol_encoding {
             crate::input::MouseProtocolEncoding::Default => None,
             crate::input::MouseProtocolEncoding::Utf8 => Some(b"\x1b[?1005h"),
@@ -1642,12 +1884,12 @@ impl GhosttyPaneTerminal {
             crate::input::MouseProtocolEncoding::SgrPixels => Some(b"\x1b[?1016h"),
         };
         if let Some(ansi) = mouse_encoding_ansi {
-            core.terminal.write(ansi);
+            seed_write(&mut core, ansi);
         }
 
         if input_state.modify_other_keys {
             core.kitty_keyboard.observe(b"\x1b[>4;2m");
-            core.terminal.write(b"\x1b[>4;2m");
+            seed_write(&mut core, b"\x1b[>4;2m");
         }
 
         if let Ok(mut key_encoder) = self.key_encoder.lock() {
@@ -1672,7 +1914,7 @@ impl GhosttyPaneTerminal {
             return;
         };
         core.kitty_keyboard.observe(ansi.as_bytes());
-        core.terminal.write(ansi.as_bytes());
+        seed_write(&mut core, ansi.as_bytes());
         if let Ok(mut key_encoder) = self.key_encoder.lock() {
             configure_key_encoder(&mut key_encoder, &core.terminal);
         }
@@ -1728,6 +1970,18 @@ impl GhosttyPaneTerminal {
             let _ = core
                 .terminal
                 .resize(cols, rows, cell_width_px, cell_height_px);
+            let applied_cols = core.terminal.cols().unwrap_or(cols);
+            let applied_rows = core.terminal.rows().unwrap_or(rows);
+            let GhosttyPaneCore {
+                terminal, stream, ..
+            } = &mut *core;
+            stream.resized(
+                terminal,
+                applied_cols,
+                applied_rows,
+                cell_width_px,
+                cell_height_px,
+            );
             let synchronized_output_after = core
                 .terminal
                 .mode_get(crate::ghostty::MODE_SYNCHRONIZED_OUTPUT)
@@ -1744,6 +1998,7 @@ impl GhosttyPaneTerminal {
                 if let Some(ansi) = replay_ansi.as_deref() {
                     core.terminal.scroll_viewport_bottom();
                     core.terminal.write(ansi.as_bytes());
+                    core.tee_bytes(ansi.as_bytes());
                 }
             }
             #[cfg(windows)]
@@ -1796,6 +2051,8 @@ impl GhosttyPaneTerminal {
             .lock()
             .map_err(|_| "terminal lock poisoned".to_owned())?;
         if core.terminal.clear_screen() {
+            // The clear has no byte form: subscribers get a fresh Snapshot.
+            core.stream.invalidate_all();
             #[cfg(windows)]
             {
                 core.recent_fallback = windows_recent_fallback::Cache::default();
@@ -1803,6 +2060,126 @@ impl GhosttyPaneTerminal {
             }
         }
         Ok(())
+    }
+
+    /// Subscribes `client_id`: queues a Snapshot at the current offset on
+    /// `lane`, then mirrors every later byte and event to it. Both happen under
+    /// one hold of the core lock, so no byte falls between them.
+    pub(crate) fn stream_subscribe(
+        &self,
+        client_id: u64,
+        lane: Box<dyn super::stream::StreamLane>,
+        history_rows: u16,
+    ) -> Result<(), StreamSnapshotError> {
+        self.stream_subscribe_with_cap(
+            client_id,
+            lane,
+            history_rows,
+            crate::protocol::STREAM_SNAPSHOT_MAX_BYTES,
+        )
+    }
+
+    pub(super) fn stream_subscribe_with_cap(
+        &self,
+        client_id: u64,
+        lane: Box<dyn super::stream::StreamLane>,
+        history_rows: u16,
+        max_bytes: usize,
+    ) -> Result<(), StreamSnapshotError> {
+        let mut core = self
+            .core
+            .lock()
+            .map_err(|_| StreamSnapshotError::Unavailable)?;
+        let (snapshot, primary_omitted) = build_stream_snapshot(
+            &mut core,
+            crate::protocol::StreamSnapshotReason::Subscribe,
+            history_rows,
+            max_bytes,
+        )?;
+        if lane.push_snapshot(snapshot).is_ok() {
+            core.stream
+                .add_subscriber(client_id, lane, history_rows, primary_omitted);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stream_unsubscribe(&self, client_id: u64) -> bool {
+        self.core
+            .lock()
+            .map(|mut core| core.stream.remove_subscriber(client_id))
+            .unwrap_or(false)
+    }
+
+    /// Replaces everything queued for `client_id` with a fresh Snapshot at the
+    /// current offset and resumes its bytes. A non-zero `history_rows`
+    /// replaces its window first. Returns `false` if it is not subscribed. On
+    /// `TooLarge` the subscriber is removed.
+    pub(crate) fn stream_resnapshot(
+        &self,
+        client_id: u64,
+        history_rows: u16,
+        reason: crate::protocol::StreamSnapshotReason,
+    ) -> Result<bool, StreamSnapshotError> {
+        self.stream_resnapshot_with_cap(
+            client_id,
+            history_rows,
+            reason,
+            crate::protocol::STREAM_SNAPSHOT_MAX_BYTES,
+        )
+    }
+
+    pub(super) fn stream_resnapshot_with_cap(
+        &self,
+        client_id: u64,
+        history_rows: u16,
+        reason: crate::protocol::StreamSnapshotReason,
+        max_bytes: usize,
+    ) -> Result<bool, StreamSnapshotError> {
+        let mut core = self
+            .core
+            .lock()
+            .map_err(|_| StreamSnapshotError::Unavailable)?;
+        let Some(window) = core.stream.update_window(client_id, history_rows) else {
+            return Ok(false);
+        };
+        let reason = core
+            .stream
+            .resnapshot_reason(client_id, reason)
+            .unwrap_or(reason);
+        match build_stream_snapshot(&mut core, reason, window, max_bytes) {
+            Ok((snapshot, primary_omitted)) => {
+                Ok(core
+                    .stream
+                    .reset_subscriber(client_id, snapshot, primary_omitted))
+            }
+            Err(err) => {
+                core.stream.remove_subscriber(client_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Queues the history chunk just above absolute row `before_row` for
+    /// `client_id`. Never touches the offset or the subscriber's Snapshot state.
+    pub(crate) fn stream_history_chunk(&self, client_id: u64, before_row: u64, rows: u16) -> bool {
+        let Ok(mut core) = self.core.lock() else {
+            return false;
+        };
+        if !core.stream.is_subscribed(client_id) {
+            return false;
+        }
+        match build_stream_history_chunk(
+            &mut core,
+            before_row,
+            rows,
+            crate::protocol::STREAM_SNAPSHOT_MAX_BYTES,
+        ) {
+            Ok(chunk) => core.stream.push_history_chunk(client_id, chunk),
+            Err(err) => {
+                warn!(client_id, ?err, "stream history chunk failed");
+                false
+            }
+        }
     }
 
     pub fn set_scroll_offset_from_bottom(&self, lines: usize) {
@@ -3496,12 +3873,22 @@ fn host_theme_color_to_ghostty(color: crate::terminal_theme::RgbColor) -> crate:
 }
 
 fn apply_cached_host_default_color(core: &mut GhosttyPaneCore, query: DefaultColorQuery) {
-    write_host_terminal_theme_selective(
+    // Runs between PTY segments, so pushing here keeps the injected write in
+    // order with the segments around it.
+    let written = write_host_terminal_theme_selective(
         &mut core.terminal,
         core.host_terminal_theme,
         matches!(query, DefaultColorQuery::Foreground),
         matches!(query, DefaultColorQuery::Background),
     );
+    core.tee_bytes(&written);
+}
+
+/// Writes seed bytes into the VT and mirrors them to the stream tee.
+#[cfg(unix)]
+fn seed_write(core: &mut GhosttyPaneCore, bytes: &[u8]) {
+    core.terminal.write(bytes);
+    core.tee_seed_bytes(bytes);
 }
 
 fn mark_child_default_color_changed(

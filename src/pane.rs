@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream subscription plumbing on the pane runtime.
 use std::cell::Cell;
 use std::io;
 use std::path::Path;
@@ -31,6 +32,7 @@ mod input;
 mod kitty_keyboard;
 mod osc;
 mod state;
+pub(crate) mod stream;
 mod terminal;
 mod xtgettcap;
 
@@ -48,8 +50,9 @@ pub(crate) use self::terminal::test_encode_key_for_app;
 pub use self::terminal::InputState;
 use self::terminal::{GhosttyPaneTerminal, PaneTerminal};
 pub(crate) use self::terminal::{
-    TerminalCompressionStep, TerminalDirtyPatch, TerminalDirtyPatchOutcome, TerminalReadSnapshot,
-    TerminalSearchDirection, TerminalSearchWindow, TerminalTextPoint, TerminalWordMotion,
+    StreamSnapshotError, TerminalCompressionStep, TerminalDirtyPatch, TerminalDirtyPatchOutcome,
+    TerminalReadSnapshot, TerminalSearchDirection, TerminalSearchWindow, TerminalTextPoint,
+    TerminalWordMotion,
 };
 pub use self::{
     state::PaneState,
@@ -2531,6 +2534,8 @@ impl PaneRuntime {
         let (response_tx, _response_rx) = mpsc::channel::<Bytes>(1);
         let mut terminal = crate::ghostty::Terminal::new(cols, rows, scrollback_limit_bytes)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
+        // Runs before the pane terminal and its stream tee exist; a Snapshot
+        // carries this state, so it needs no stream event.
         terminal
             .resize(cols, rows, cell_width_px, cell_height_px)
             .map_err(|e| std::io::Error::other(e.to_string()))?;
@@ -3384,6 +3389,37 @@ impl PaneRuntime {
     pub fn scroll_down(&self, lines: usize) {
         self.terminal.scroll_down(lines);
         self.compression.wake();
+    }
+
+    /// Subscribes a byte stream client: a Snapshot now, then every byte the
+    /// pane's VT consumes. See `GhosttyPaneTerminal::stream_subscribe`.
+    pub(crate) fn stream_subscribe(
+        &self,
+        client_id: u64,
+        lane: Box<dyn stream::StreamLane>,
+        history_rows: u16,
+    ) -> Result<(), StreamSnapshotError> {
+        self.terminal
+            .stream_subscribe(client_id, lane, history_rows)
+    }
+
+    pub(crate) fn stream_unsubscribe(&self, client_id: u64) -> bool {
+        self.terminal.stream_unsubscribe(client_id)
+    }
+
+    pub(crate) fn stream_resnapshot(
+        &self,
+        client_id: u64,
+        history_rows: u16,
+        reason: crate::protocol::StreamSnapshotReason,
+    ) -> Result<bool, StreamSnapshotError> {
+        self.terminal
+            .stream_resnapshot(client_id, history_rows, reason)
+    }
+
+    pub(crate) fn stream_history_chunk(&self, client_id: u64, before_row: u64, rows: u16) -> bool {
+        self.terminal
+            .stream_history_chunk(client_id, before_row, rows)
     }
 
     pub fn clear_screen(&self) -> Result<(), String> {

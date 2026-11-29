@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): replayable snapshot and history row formatting, tracked rows.
 #![allow(dead_code)]
 
 #[allow(
@@ -37,6 +38,94 @@ pub use bindings as ffi;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Error(ffi::GhosttyResult);
+
+/// Terminal state the formatter emits around the cells. Palette, modes and
+/// tab stops come before the content; the rest after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FormatterExtras {
+    palette: bool,
+    modes: bool,
+    tabstops: bool,
+    scrolling_region: bool,
+    keyboard: bool,
+    style: bool,
+    hyperlink: bool,
+    protection: bool,
+    kitty_keyboard: bool,
+    charsets: bool,
+}
+
+impl FormatterExtras {
+    const NONE: Self = Self {
+        palette: false,
+        modes: false,
+        tabstops: false,
+        scrolling_region: false,
+        keyboard: false,
+        style: false,
+        hyperlink: false,
+        protection: false,
+        kitty_keyboard: false,
+        charsets: false,
+    };
+
+    /// Everything a replay needs except the cursor position and pwd.
+    const SNAPSHOT: Self = Self {
+        palette: true,
+        modes: true,
+        tabstops: true,
+        scrolling_region: true,
+        keyboard: true,
+        style: true,
+        hyperlink: true,
+        protection: true,
+        kitty_keyboard: true,
+        charsets: true,
+    };
+
+    fn before_content(self) -> Self {
+        Self {
+            palette: self.palette,
+            modes: self.modes,
+            tabstops: self.tabstops,
+            ..Self::NONE
+        }
+    }
+
+    fn after_content(self) -> Self {
+        Self {
+            palette: false,
+            modes: false,
+            tabstops: false,
+            ..self
+        }
+    }
+
+    fn any(self) -> bool {
+        self != Self::NONE
+    }
+
+    fn to_raw(self) -> ffi::GhosttyFormatterTerminalExtra {
+        ffi::GhosttyFormatterTerminalExtra {
+            size: mem::size_of::<ffi::GhosttyFormatterTerminalExtra>(),
+            palette: self.palette,
+            modes: self.modes,
+            scrolling_region: self.scrolling_region,
+            tabstops: self.tabstops,
+            pwd: false,
+            keyboard: self.keyboard,
+            screen: ffi::GhosttyFormatterScreenExtra {
+                size: mem::size_of::<ffi::GhosttyFormatterScreenExtra>(),
+                cursor: false,
+                style: self.style,
+                hyperlink: self.hyperlink,
+                protection: self.protection,
+                kitty_keyboard: self.kitty_keyboard,
+                charsets: self.charsets,
+            },
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FormatterFormat {
@@ -188,6 +277,7 @@ pub const MOUSE_FORMAT_SGR_PIXELS: ffi::GhosttyMouseFormat =
     ffi::GhosttyMouseFormat_GHOSTTY_MOUSE_FORMAT_SGR_PIXELS;
 
 pub const MODE_APPLICATION_CURSOR_KEYS: u16 = 1;
+pub const MODE_AUTOWRAP: u16 = 7;
 pub const MODE_FOCUS_EVENT: u16 = 1004;
 pub const MODE_MOUSE_UTF8: u16 = 1005;
 pub const MODE_MOUSE_SGR: u16 = 1006;
@@ -200,6 +290,7 @@ pub const MODE_COLOR_SCHEME_REPORT: u16 = 2031;
 // These are documented in vendor/libghostty-vt/include/ghostty/vt/terminal.h,
 // but the generated bindings do not currently expose named constants for them.
 const TERMINAL_DATA_COLOR_FOREGROUND: ffi::GhosttyTerminalData = 18;
+const TERMINAL_DATA_COLOR_BACKGROUND: ffi::GhosttyTerminalData = 19;
 const TERMINAL_DATA_COLOR_CURSOR: ffi::GhosttyTerminalData = 20;
 
 const KITTY_IMAGE_STORAGE_LIMIT_BYTES: u64 = 64 * 1024 * 1024;
@@ -1623,6 +1714,126 @@ impl Terminal {
         )
     }
 
+    /// Formats a replayable copy of the active screen and the `history_rows`
+    /// rows above it (fewer if the screen has less history; none on the
+    /// alternate screen).
+    ///
+    /// Fed to a fresh terminal of the same size, the bytes rebuild those rows,
+    /// soft wraps included, with the screen as the bottom `rows` rows, then
+    /// leave the terminal's palette, modes, tab stops, scrolling region,
+    /// keyboard modes, pen, hyperlink, protection and charsets as they are
+    /// here. The cursor position is not included.
+    pub fn read_ansi_snapshot(&mut self, history_rows: usize) -> Result<Vec<u8>, Error> {
+        let total_rows = self.total_rows()?;
+        let screen_rows = usize::from(self.rows()?);
+        let history = total_rows.saturating_sub(screen_rows).min(history_rows);
+        let start = total_rows.saturating_sub(screen_rows + history);
+        // Rows are replayed with soft wraps; with autowrap off the replay of a
+        // wrapped row would overwrite its last column instead of wrapping. The
+        // mode is a plain flag, so formatting with it on and restoring it
+        // changes nothing else; the replaying side restores it from state.
+        let autowrap = self.mode_get(MODE_AUTOWRAP)?;
+        if !autowrap {
+            self.mode_set(MODE_AUTOWRAP, true)?;
+        }
+        let result = self.format_replay(start, total_rows, FormatterExtras::SNAPSHOT);
+        if !autowrap {
+            self.mode_set(MODE_AUTOWRAP, false)?;
+        }
+        result
+    }
+
+    /// Formats screen rows `first..first + count` (screen coordinates, 0 =
+    /// oldest retained row) with cells, styles, hyperlinks and soft wraps only.
+    /// Fed to a fresh terminal, the bytes produce exactly the rows read.
+    pub fn read_ansi_rows(&self, first: usize, count: usize) -> Result<Vec<u8>, Error> {
+        let end = first.saturating_add(count).min(self.total_rows()?);
+        if first >= end {
+            return Ok(Vec::new());
+        }
+        self.format_replay(first, end, FormatterExtras::NONE)
+    }
+
+    /// Whether screen row `row` holds any text, by the same rule the
+    /// formatter uses to treat a row as blank.
+    pub fn screen_row_has_text(&self, row: usize) -> Result<bool, Error> {
+        let Ok(row) = u32::try_from(row) else {
+            return Ok(false);
+        };
+        let cols = self.cols()?;
+        let mut grid_ref = self.grid_ref(ghostty_screen_point(0, row))?;
+        for x in 0..cols {
+            grid_ref.x = x;
+            let mut required = 0usize;
+            let result = unsafe {
+                ffi::ghostty_grid_ref_graphemes(&grid_ref, ptr::null_mut(), 0, &mut required)
+            };
+            if result != ffi::GhosttyResult_GHOSTTY_OUT_OF_SPACE {
+                result.into_result()?;
+            }
+            if required > 0 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Formats screen rows `start..end` so that a replay lands every row,
+    /// including the trailing blank rows the formatter leaves out, then the
+    /// state that follows content (scrolling region, keyboard, pen and so on).
+    fn format_replay(
+        &self,
+        start: usize,
+        end: usize,
+        extras: FormatterExtras,
+    ) -> Result<Vec<u8>, Error> {
+        let mut last_text_row = None;
+        for row in (start..end).rev() {
+            if self.screen_row_has_text(row)? {
+                last_text_row = Some(row);
+                break;
+            }
+        }
+        let cols = self.cols()?;
+        let format = |first: usize, last: usize, extras: FormatterExtras| {
+            self.read_formatted_selection_bytes(
+                ghostty_screen_point(0, u32::try_from(first).unwrap_or(u32::MAX)),
+                ghostty_screen_point(
+                    cols.saturating_sub(1),
+                    u32::try_from(last).unwrap_or(u32::MAX),
+                ),
+                false,
+                FormatterFormat::Vt,
+                true,
+                false,
+                extras,
+            )
+        };
+        // The formatter stops after the last row with text, with no newline
+        // after it. The missing rows are newlines, and they must come before
+        // the scrolling region and pen are restored, or they would scroll
+        // inside the region and paint with the pen.
+        let padding = match last_text_row {
+            Some(row) => end - 1 - row,
+            None => end - start - 1,
+        };
+        if padding == 0 {
+            return format(start, end - 1, extras);
+        }
+        let mut out = format(start, end - 1, extras.before_content())?;
+        out.reserve(padding * 2);
+        for _ in 0..padding {
+            out.extend_from_slice(b"\r\n");
+        }
+        let after = extras.after_content();
+        if after.any() {
+            // The last row is blank, so formatting only it emits no content,
+            // just the state that follows content.
+            out.extend(format(end - 1, end - 1, after)?);
+        }
+        Ok(out)
+    }
+
     fn read_formatted_selection(
         &self,
         start: ffi::GhosttyPoint,
@@ -1632,6 +1843,32 @@ impl Terminal {
         unwrap: bool,
         trim: bool,
     ) -> Result<String, Error> {
+        let bytes = self.read_formatted_selection_bytes(
+            start,
+            end,
+            rectangle,
+            format,
+            unwrap,
+            trim,
+            FormatterExtras::NONE,
+        )?;
+        Ok(match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn read_formatted_selection_bytes(
+        &self,
+        start: ffi::GhosttyPoint,
+        end: ffi::GhosttyPoint,
+        rectangle: bool,
+        format: FormatterFormat,
+        unwrap: bool,
+        trim: bool,
+        extras: FormatterExtras,
+    ) -> Result<Vec<u8>, Error> {
         let mut start_ref = ffi::GhosttyGridRef {
             size: mem::size_of::<ffi::GhosttyGridRef>(),
             ..Default::default()
@@ -1651,7 +1888,7 @@ impl Terminal {
             end: end_ref,
             rectangle,
         };
-        self.format_selection(&selection, format, unwrap, trim)
+        self.format_selection_bytes(&selection, format, unwrap, trim, extras)
     }
 
     fn format_selection(
@@ -1661,20 +1898,29 @@ impl Terminal {
         unwrap: bool,
         trim: bool,
     ) -> Result<String, Error> {
+        let bytes =
+            self.format_selection_bytes(selection, format, unwrap, trim, FormatterExtras::NONE)?;
+        Ok(match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+        })
+    }
+
+    fn format_selection_bytes(
+        &self,
+        selection: &ffi::GhosttySelection,
+        format: FormatterFormat,
+        unwrap: bool,
+        trim: bool,
+        extras: FormatterExtras,
+    ) -> Result<Vec<u8>, Error> {
         let mut formatter: ffi::GhosttyFormatter = ptr::null_mut();
         let options = ffi::GhosttyFormatterTerminalOptions {
             size: mem::size_of::<ffi::GhosttyFormatterTerminalOptions>(),
             emit: format.as_raw(),
             unwrap,
             trim,
-            extra: ffi::GhosttyFormatterTerminalExtra {
-                size: mem::size_of::<ffi::GhosttyFormatterTerminalExtra>(),
-                screen: ffi::GhosttyFormatterScreenExtra {
-                    size: mem::size_of::<ffi::GhosttyFormatterScreenExtra>(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            extra: extras.to_raw(),
             selection,
         };
         unsafe {
@@ -1692,11 +1938,10 @@ impl Terminal {
         }
         result.into_result()?;
 
-        let text = if out_len == 0 {
-            String::new()
+        let bytes = if out_len == 0 {
+            Vec::new()
         } else {
-            let bytes = unsafe { slice::from_raw_parts(out_ptr.cast_const(), out_len) };
-            String::from_utf8_lossy(bytes).into_owned()
+            unsafe { slice::from_raw_parts(out_ptr.cast_const(), out_len) }.to_vec()
         };
 
         if !out_ptr.is_null() {
@@ -1705,7 +1950,7 @@ impl Terminal {
             }
         }
 
-        Ok(text)
+        Ok(bytes)
     }
 
     pub fn clear_screen(&mut self) -> bool {
@@ -1753,12 +1998,33 @@ impl Terminal {
         self.get_u16(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_ROWS)
     }
 
+    pub fn cursor_x(&self) -> Result<u16, Error> {
+        self.get_u16(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_X)
+    }
+
     pub fn cursor_y(&self) -> Result<u16, Error> {
         self.get_u16(ffi::GhosttyTerminalData_GHOSTTY_TERMINAL_DATA_CURSOR_Y)
     }
 
     pub fn effective_foreground_color(&self) -> Result<Option<RgbColor>, Error> {
         self.get_optional_rgb_color(TERMINAL_DATA_COLOR_FOREGROUND)
+    }
+
+    pub fn effective_background_color(&self) -> Result<Option<RgbColor>, Error> {
+        self.get_optional_rgb_color(TERMINAL_DATA_COLOR_BACKGROUND)
+    }
+
+    /// Tracks screen row `row` of the active screen as the page list changes.
+    /// The row stays attached to that screen even after a screen switch.
+    pub fn track_screen_row(&self, row: usize) -> Result<TrackedRow, Error> {
+        let row =
+            u32::try_from(row).map_err(|_| Error(ffi::GhosttyResult_GHOSTTY_INVALID_VALUE))?;
+        let mut raw = ptr::null_mut();
+        unsafe {
+            ffi::ghostty_terminal_grid_ref_track(self.raw, ghostty_screen_point(0, row), &mut raw)
+                .into_result()?;
+        }
+        Ok(TrackedRow { raw })
     }
 
     pub fn effective_cursor_color(&self) -> Result<Option<RgbColor>, Error> {
@@ -2302,6 +2568,47 @@ impl Drop for KittyPlacementIteratorGuard {
 
 // SAFETY: these opaque handles are only used behind external synchronization in pane runtime.
 unsafe impl Send for Terminal {}
+
+/// A row followed through scrolling, pruning and reflow; see
+/// `Terminal::track_screen_row`.
+pub struct TrackedRow {
+    raw: ffi::GhosttyTrackedGridRef,
+}
+
+impl TrackedRow {
+    /// The row's current screen-coordinate index, or `None` once the row was
+    /// pruned or its terminal freed.
+    pub fn screen_row(&self) -> Option<usize> {
+        let mut point = ffi::GhosttyPointCoordinate::default();
+        let result = unsafe {
+            ffi::ghostty_tracked_grid_ref_point(
+                self.raw,
+                ffi::GhosttyPointTag_GHOSTTY_POINT_TAG_SCREEN,
+                &mut point,
+            )
+        };
+        (result == ffi::GhosttyResult_GHOSTTY_SUCCESS).then_some(point.y as usize)
+    }
+}
+
+impl fmt::Debug for TrackedRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TrackedRow")
+            .field("screen_row", &self.screen_row())
+            .finish()
+    }
+}
+
+impl Drop for TrackedRow {
+    fn drop(&mut self) {
+        // A tracked reference may be freed after its terminal.
+        unsafe { ffi::ghostty_tracked_grid_ref_free(self.raw) };
+    }
+}
+
+// SAFETY: like `Terminal`, a tracked row is only used by one thread at a time
+// (behind the owner's lock); the handle stays valid after the terminal is freed.
+unsafe impl Send for TrackedRow {}
 
 impl Drop for Terminal {
     fn drop(&mut self) {
@@ -3770,6 +4077,9 @@ impl<'a> RowCellIter<'a> {
 
 #[cfg(test)]
 mod test_allocations;
+
+#[cfg(test)]
+mod snapshot_tests;
 
 #[cfg(test)]
 mod tests {
