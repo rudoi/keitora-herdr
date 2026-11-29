@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream handshake, a bounded per-client stream lane and direct stream input.
 //! Blocking client socket transport for the headless server.
 //!
 //! This module owns the thin-client handshake, read loop, and writer loop.
@@ -17,6 +18,7 @@ use tokio::sync::mpsc;
 use tracing::{debug, warn};
 
 use crate::ipc::LocalStream;
+use crate::pane::stream::{StreamHistoryChunk, StreamLane, StreamLaneItem, StreamPushError};
 use crate::protocol::endpoint::{
     EndpointClientHello, EndpointServerWelcome, ENDPOINT_HELLO_KIND, ENDPOINT_PROTOCOL_GENERATION,
     ENDPOINT_WELCOME_KIND,
@@ -117,6 +119,16 @@ fn decode_endpoint_request(request: &str) -> serde_json::Result<DecodedEndpointR
 /// Maximum structured input events accepted in one client message.
 const MAX_INPUT_EVENT_BATCH: usize = 4096;
 
+/// Budget of one client's stream lane, in queued bytes. A push past it drops
+/// the lane and owes the client a fresh Snapshot.
+pub(crate) const STREAM_LANE_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// A push extends the last queued byte item while that item is smaller than
+/// this, so a burst of small PTY reads does not become many queue entries.
+const STREAM_COALESCE_BYTES: usize = 16 * 1024;
+/// Most bytes one `StreamBytes` frame carries: the writer merges contiguous
+/// queued items up to this and splits a larger item.
+const STREAM_FRAME_MAX_BYTES: usize = 64 * 1024;
+
 /// Channels owned by the server side of a client writer thread.
 #[derive(Clone, Debug)]
 pub(crate) struct ClientWriter {
@@ -124,9 +136,19 @@ pub(crate) struct ClientWriter {
     pub(crate) control: ClientControlWriter,
     /// Droppable render messages. Capacity is one so slow clients cannot build lag.
     pub(crate) render: ClientRenderWriter,
+    /// Ordered, bounded byte stream items for a byte stream client.
+    pub(crate) stream: ClientStreamWriter,
 }
 
 impl ClientWriter {
+    fn for_queue(queue: Arc<ClientWriterQueue>) -> Self {
+        Self {
+            control: ClientControlWriter::queue(queue.clone()),
+            render: ClientRenderWriter::queue(queue.clone()),
+            stream: ClientStreamWriter::queue(queue),
+        }
+    }
+
     /// Drops render-lane work that has not yet been claimed by the writer.
     pub(crate) fn discard_pending_render(&self) {
         self.render.queue.discard_pending_render();
@@ -134,10 +156,38 @@ impl ClientWriter {
 
     #[cfg(all(test, unix))]
     pub(crate) fn test_paused() -> Self {
-        let queue = ClientWriterQueue::new();
-        Self {
-            control: ClientControlWriter::queue(queue.clone()),
-            render: ClientRenderWriter::queue(queue),
+        Self::for_queue(ClientWriterQueue::new())
+    }
+
+    /// A writer with no writer thread and a stream lane of `stream_budget`
+    /// bytes; `test_pop_writes` takes what the writer thread would write.
+    #[cfg(test)]
+    pub(crate) fn test_queued(stream_budget: usize) -> Self {
+        Self::for_queue(ClientWriterQueue::with_stream_budget(stream_budget))
+    }
+
+    /// Everything the writer thread would do next, in its order, without
+    /// waiting: framed messages per lane and resync nudges.
+    #[cfg(test)]
+    pub(crate) fn test_pop_writes(&self) -> Vec<TestWrite> {
+        let queue = &self.control.queue;
+        let mut writes = Vec::new();
+        loop {
+            let item = {
+                let mut state = queue.lock_state();
+                queue.next_item(&mut state)
+            };
+            let Some(item) = item else {
+                return writes;
+            };
+            writes.push(match item {
+                ClientWriteItem::Control(data) => TestWrite::Control(data),
+                ClientWriteItem::Render(data) => TestWrite::Render(data),
+                ClientWriteItem::Stream(item) => {
+                    TestWrite::Stream(frame_stream_item(item).expect("frame stream item"))
+                }
+                ClientWriteItem::StreamResyncNeeded => TestWrite::StreamResyncNeeded,
+            });
         }
     }
 
@@ -167,18 +217,18 @@ impl ClientWriter {
     ) -> Self {
         let queue = ClientWriterQueue::new();
         let drain = queue.clone();
-        let control_writer = ClientControlWriter::queue(queue.clone());
-        let mut render_writer = ClientRenderWriter::queue(queue);
-        render_writer.test_render = Some(render.clone());
-        let writer = Self {
-            control: control_writer,
-            render: render_writer,
-        };
+        let mut writer = Self::for_queue(queue);
+        writer.render.test_render = Some(render.clone());
         std::thread::spawn(move || {
             while let Some(item) = drain.recv() {
                 let sent = match item {
                     ClientWriteItem::Control(data) => control.send(data).is_ok(),
                     ClientWriteItem::Render(data) => render.send(data).is_ok(),
+                    // Stream frames are reliable, so they share the control channel.
+                    ClientWriteItem::Stream(item) => frame_stream_item(item)
+                        .map(|data| control.send(data).is_ok())
+                        .unwrap_or(false),
+                    ClientWriteItem::StreamResyncNeeded => true,
                 };
                 if !sent {
                     break;
@@ -225,6 +275,81 @@ macro_rules! writer_handle {
 }
 writer_handle!(ClientControlWriter);
 writer_handle!(ClientRenderWriter);
+writer_handle!(ClientStreamWriter);
+
+/// What a test writer would have written; see `ClientWriter::test_pop_writes`.
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum TestWrite {
+    Control(Vec<u8>),
+    Render(Vec<u8>),
+    Stream(Vec<u8>),
+    StreamResyncNeeded,
+}
+
+/// Handle a pane's stream tee pushes one byte stream client's items through.
+/// A push only takes that client's queue mutex: it never waits on the socket,
+/// and a push that does not fit is refused rather than waited on.
+#[derive(Debug)]
+pub(crate) struct ClientStreamWriter {
+    queue: Arc<ClientWriterQueue>,
+    #[cfg(test)]
+    test_render: Option<std::sync::mpsc::SyncSender<Vec<u8>>>,
+}
+
+impl ClientStreamWriter {
+    fn queue(queue: Arc<ClientWriterQueue>) -> Self {
+        queue.add_sender();
+        Self {
+            queue,
+            #[cfg(test)]
+            test_render: None,
+        }
+    }
+
+    /// A lane with no writer thread and a budget of `budget` bytes.
+    #[cfg(test)]
+    pub(crate) fn test_with_budget(budget: usize) -> Self {
+        Self::queue(ClientWriterQueue::with_stream_budget(budget))
+    }
+
+    /// What the writer thread would take next, without waiting.
+    #[cfg(test)]
+    fn test_next(&self) -> Option<ClientWriteItem> {
+        let mut state = self.queue.lock_state();
+        self.queue.next_item(&mut state)
+    }
+}
+
+impl StreamLane for ClientStreamWriter {
+    fn try_push(&self, item: StreamLaneItem) -> Result<(), StreamPushError> {
+        self.queue.try_push_stream(item)
+    }
+
+    fn push_snapshot(
+        &self,
+        snapshot: crate::protocol::StreamSnapshot,
+    ) -> Result<(), StreamPushError> {
+        self.queue
+            .push_stream_unbounded(StreamLaneItem::Snapshot(Box::new(snapshot)))
+    }
+
+    fn push_history_chunk(&self, chunk: StreamHistoryChunk) -> Result<(), StreamPushError> {
+        self.queue
+            .push_stream_unbounded(StreamLaneItem::HistoryChunk(chunk))
+    }
+
+    fn reset_with_snapshot(
+        &self,
+        snapshot: crate::protocol::StreamSnapshot,
+    ) -> Result<(), StreamPushError> {
+        self.queue.reset_stream_with_snapshot(snapshot)
+    }
+
+    fn mark_overflowed(&self) {
+        self.queue.mark_stream_overflowed();
+    }
+}
 
 impl ClientControlWriter {
     fn queue(queue: Arc<ClientWriterQueue>) -> Self {
@@ -275,6 +400,15 @@ struct ClientWriterQueueState {
     control: VecDeque<Vec<u8>>,
     ordered: VecDeque<Vec<u8>>,
     render: Option<Vec<u8>>,
+    /// Byte stream items in stream order.
+    stream: VecDeque<StreamLaneItem>,
+    /// Budget bytes of everything in `stream`.
+    stream_bytes: usize,
+    stream_budget: usize,
+    /// The lane dropped its queue and refuses pushes until a Snapshot resets it.
+    stream_overflowed: bool,
+    /// The writer already asked the main loop for that Snapshot.
+    stream_resync_requested: bool,
     senders: usize,
     writer_alive: bool,
 }
@@ -283,16 +417,146 @@ struct ClientWriterQueueState {
 enum ClientWriteItem {
     Control(Vec<u8>),
     Render(Vec<u8>),
+    Stream(StreamLaneItem),
+    /// The stream lane overflowed and has drained: the client needs a Snapshot.
+    StreamResyncNeeded,
 }
 
 impl ClientWriterQueue {
     fn new() -> Arc<Self> {
+        Self::with_stream_budget(STREAM_LANE_MAX_BYTES)
+    }
+
+    fn with_stream_budget(stream_budget: usize) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(ClientWriterQueueState {
                 writer_alive: true,
+                stream_budget,
                 ..ClientWriterQueueState::default()
             }),
             ready: Condvar::new(),
+        })
+    }
+
+    /// Queues a byte or event item within the lane budget. A byte item that
+    /// continues a small queued byte item extends it instead.
+    fn try_push_stream(&self, item: StreamLaneItem) -> Result<(), StreamPushError> {
+        let mut state = self.lock_state();
+        if !state.writer_alive {
+            return Err(StreamPushError::Disconnected);
+        }
+        let size = item.budget_bytes();
+        if state.stream_overflowed || state.stream_bytes + size > state.stream_budget {
+            return Err(StreamPushError::Full);
+        }
+        state.stream_bytes += size;
+        let item = match (state.stream.back_mut(), item) {
+            (
+                Some(StreamLaneItem::Bytes {
+                    offset: last_offset,
+                    bytes: last,
+                }),
+                StreamLaneItem::Bytes { offset, bytes },
+            ) if *last_offset + last.len() as u64 == offset
+                && last.len() < STREAM_COALESCE_BYTES =>
+            {
+                let mut merged = Vec::with_capacity(last.len() + bytes.len());
+                merged.extend_from_slice(last);
+                merged.extend_from_slice(&bytes);
+                *last = bytes::Bytes::from(merged);
+                None
+            }
+            (_, item) => Some(item),
+        };
+        if let Some(item) = item {
+            state.stream.push_back(item);
+        }
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    /// Queues a Snapshot or history chunk whatever the budget.
+    fn push_stream_unbounded(&self, item: StreamLaneItem) -> Result<(), StreamPushError> {
+        let mut state = self.lock_state();
+        if !state.writer_alive {
+            return Err(StreamPushError::Disconnected);
+        }
+        state.stream_bytes += item.budget_bytes();
+        state.stream.push_back(item);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn mark_stream_overflowed(&self) {
+        let mut state = self.lock_state();
+        state.stream.clear();
+        state.stream_bytes = 0;
+        state.stream_overflowed = true;
+        self.ready.notify_one();
+    }
+
+    fn reset_stream_with_snapshot(
+        &self,
+        snapshot: crate::protocol::StreamSnapshot,
+    ) -> Result<(), StreamPushError> {
+        let mut state = self.lock_state();
+        if !state.writer_alive {
+            return Err(StreamPushError::Disconnected);
+        }
+        let item = StreamLaneItem::Snapshot(Box::new(snapshot));
+        state.stream.clear();
+        state.stream_overflowed = false;
+        state.stream_resync_requested = false;
+        state.stream_bytes = item.budget_bytes();
+        state.stream.push_back(item);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    /// Takes the next stream item. Contiguous byte items are merged into one
+    /// of at most `STREAM_FRAME_MAX_BYTES` and a larger one is split, so a
+    /// burst goes out as few frames.
+    fn pop_stream(state: &mut ClientWriterQueueState) -> Option<StreamLaneItem> {
+        let item = state.stream.pop_front()?;
+        let StreamLaneItem::Bytes { offset, bytes } = item else {
+            state.stream_bytes = state.stream_bytes.saturating_sub(item.budget_bytes());
+            return Some(item);
+        };
+        if bytes.len() > STREAM_FRAME_MAX_BYTES {
+            let head = bytes.slice(..STREAM_FRAME_MAX_BYTES);
+            state.stream.push_front(StreamLaneItem::Bytes {
+                offset: offset + STREAM_FRAME_MAX_BYTES as u64,
+                bytes: bytes.slice(STREAM_FRAME_MAX_BYTES..),
+            });
+            state.stream_bytes = state.stream_bytes.saturating_sub(head.len());
+            return Some(StreamLaneItem::Bytes {
+                offset,
+                bytes: head,
+            });
+        }
+        let mut merged: Option<Vec<u8>> = None;
+        let mut len = bytes.len();
+        while let Some(StreamLaneItem::Bytes {
+            offset: next_offset,
+            bytes: next,
+        }) = state.stream.front()
+        {
+            if *next_offset != offset + len as u64 || len + next.len() > STREAM_FRAME_MAX_BYTES {
+                break;
+            }
+            let buffer = merged.get_or_insert_with(|| {
+                let mut buffer = Vec::with_capacity(STREAM_FRAME_MAX_BYTES);
+                buffer.extend_from_slice(&bytes);
+                buffer
+            });
+            buffer.extend_from_slice(next);
+            len += next.len();
+            state.stream.pop_front();
+        }
+        state.stream_bytes = state.stream_bytes.saturating_sub(len);
+        Some(StreamLaneItem::Bytes {
+            offset,
+            bytes: merged.map_or(bytes, bytes::Bytes::from),
         })
     }
 
@@ -353,18 +617,35 @@ impl ClientWriterQueue {
         Ok(())
     }
 
+    /// The next item to write, by priority: control, ordered render, stream,
+    /// a resync nudge once an overflowed stream lane has drained, then the
+    /// render slot.
+    fn next_item(&self, state: &mut ClientWriterQueueState) -> Option<ClientWriteItem> {
+        if let Some(data) = state.control.pop_front() {
+            return Some(ClientWriteItem::Control(data));
+        }
+        if let Some(data) = state.ordered.pop_front() {
+            self.ready.notify_one();
+            return Some(ClientWriteItem::Render(data));
+        }
+        if let Some(item) = Self::pop_stream(state) {
+            return Some(ClientWriteItem::Stream(item));
+        }
+        if state.stream_overflowed && !state.stream_resync_requested {
+            state.stream_resync_requested = true;
+            return Some(ClientWriteItem::StreamResyncNeeded);
+        }
+        if let Some(data) = state.render.take() {
+            return Some(ClientWriteItem::Render(data));
+        }
+        None
+    }
+
     fn recv(&self) -> Option<ClientWriteItem> {
         let mut state = self.lock_state();
         loop {
-            if let Some(data) = state.control.pop_front() {
-                return Some(ClientWriteItem::Control(data));
-            }
-            if let Some(data) = state.ordered.pop_front() {
-                self.ready.notify_one();
-                return Some(ClientWriteItem::Render(data));
-            }
-            if let Some(data) = state.render.take() {
-                return Some(ClientWriteItem::Render(data));
+            if let Some(item) = self.next_item(&mut state) {
+                return Some(item);
             }
             if state.senders == 0 {
                 return None;
@@ -381,6 +662,8 @@ impl ClientWriterQueue {
         state.writer_alive = false;
         state.render = None;
         state.ordered.clear();
+        state.stream.clear();
+        state.stream_bytes = 0;
         self.ready.notify_all();
     }
 
@@ -585,6 +868,12 @@ pub(crate) trait StreamInputSink: Send {
     fn send(&self, data: Vec<u8>);
 }
 
+impl StreamInputSink for crate::pane::StreamInput {
+    fn send(&self, data: Vec<u8>) {
+        crate::pane::StreamInput::send(self, data);
+    }
+}
+
 /// Slot through which a byte stream client's read loop hands input straight to
 /// its pane, bypassing the main loop. It is empty until the client is
 /// registered and again after it is removed or taken over; input that arrives
@@ -604,7 +893,6 @@ impl std::fmt::Debug for StreamInputSlot {
 
 impl StreamInputSlot {
     /// Routes later input to `sink`.
-    #[cfg_attr(not(test), allow(dead_code))] // filled once the pane writer handle exists
     pub(crate) fn set(&self, sink: Box<dyn StreamInputSink>) {
         *self.lock() = Some(sink);
     }
@@ -995,10 +1283,7 @@ pub(crate) fn handle_client_handshake(
 
     // Create separate channels for reliable control messages and droppable renders.
     let writer_queue = ClientWriterQueue::new();
-    let writer = ClientWriter {
-        control: ClientControlWriter::queue(writer_queue.clone()),
-        render: ClientRenderWriter::queue(writer_queue.clone()),
-    };
+    let writer = ClientWriter::for_queue(writer_queue.clone());
 
     // Spawn a writer thread that forwards messages from the channels to the stream.
     let write_stream = stream.try_clone()?;
@@ -1129,6 +1414,30 @@ fn client_writer_loop(
                 );
                 written
             }
+            ClientWriteItem::Stream(item) => match frame_stream_item(item) {
+                Ok(data) => {
+                    let written = write_framed_bytes(&mut stream, &data);
+                    crate::perf_flags::trace(
+                        "stream_written",
+                        crate::perf_flags::TraceId::Client(client_id),
+                        data.len() as u64,
+                    );
+                    written
+                }
+                Err(err) => {
+                    warn!(client_id, err = %err, "failed to frame stream item, closing");
+                    false
+                }
+            },
+            ClientWriteItem::StreamResyncNeeded => {
+                // The main loop owns the pane, so it builds the Snapshot; this
+                // thread may block on the event channel.
+                let _ = server_event_tx.blocking_send(ServerEvent::StreamResync {
+                    client_id,
+                    history_rows: 0,
+                });
+                true
+            }
         };
         if !written {
             let _ = server_event_tx.blocking_send(ServerEvent::ClientDisconnected { client_id });
@@ -1137,6 +1446,29 @@ fn client_writer_loop(
     }
     writer_queue.close_writer();
     debug!("client writer thread exiting");
+}
+
+/// Frames one stream lane item as its wire message.
+fn frame_stream_item(item: StreamLaneItem) -> Result<Vec<u8>, protocol::FramingError> {
+    let message = match item {
+        StreamLaneItem::Snapshot(snapshot) => ServerMessage::StreamSnapshot(snapshot),
+        StreamLaneItem::Bytes { offset, bytes } => ServerMessage::StreamBytes {
+            offset,
+            bytes: bytes.to_vec(),
+        },
+        StreamLaneItem::Event { offset, event } => ServerMessage::StreamEvent { offset, event },
+        StreamLaneItem::HistoryChunk(chunk) => ServerMessage::StreamHistoryChunk {
+            before_row: chunk.before_row,
+            first_row: chunk.first_row,
+            oldest_row: chunk.oldest_row,
+            history_epoch: chunk.history_epoch,
+            rows: chunk.rows,
+            ansi: chunk.ansi,
+        },
+    };
+    let mut framed = Vec::new();
+    protocol::write_message(&mut framed, &message)?;
+    Ok(framed)
 }
 
 fn write_framed_bytes(stream: &mut LocalStream, data: &[u8]) -> bool {
@@ -1722,13 +2054,7 @@ mod tests {
 
     fn test_queue_writer() -> (ClientWriter, Arc<ClientWriterQueue>) {
         let queue = ClientWriterQueue::new();
-        (
-            ClientWriter {
-                control: ClientControlWriter::queue(queue.clone()),
-                render: ClientRenderWriter::queue(queue.clone()),
-            },
-            queue,
-        )
+        (ClientWriter::for_queue(queue.clone()), queue)
     }
 
     fn frame_server_message(message: &ServerMessage) -> Vec<u8> {
@@ -2583,6 +2909,420 @@ mod tests {
             ServerEvent::ClientDetach { client_id: 7 }
         ));
         handle.join().unwrap().unwrap();
+    }
+
+    fn lane_snapshot(offset: u64, ansi: &[u8]) -> crate::protocol::StreamSnapshot {
+        crate::protocol::StreamSnapshot {
+            offset,
+            reason: crate::protocol::StreamSnapshotReason::Subscribe,
+            cols: 10,
+            rows: 4,
+            payload: crate::protocol::StreamSnapshotPayload::VtReplay {
+                ansi: ansi.to_vec(),
+                state: crate::protocol::StreamStateRecord {
+                    cols: 10,
+                    rows: 4,
+                    cell_width_px: 8,
+                    cell_height_px: 16,
+                    alternate_screen: false,
+                    primary_omitted: false,
+                    cursor_x: 0,
+                    cursor_y: 0,
+                    cursor_visible: true,
+                    cursor_blinking: false,
+                    cursor_style: 0,
+                    modes: Vec::new(),
+                    kitty_keyboard_flags: 0,
+                    modify_other_keys: false,
+                    default_fg: None,
+                    default_bg: None,
+                    cursor_color: None,
+                    palette: Vec::new(),
+                    history_first_row: 0,
+                    oldest_row: 0,
+                    history_epoch: 0,
+                    history_rows_sent: 0,
+                    window_rows: 0,
+                },
+            },
+        }
+    }
+
+    fn lane_bytes(offset: u64, bytes: &[u8]) -> StreamLaneItem {
+        StreamLaneItem::Bytes {
+            offset,
+            bytes: bytes::Bytes::copy_from_slice(bytes),
+        }
+    }
+
+    // The stream lane is its own lane: a full render slot never refuses a
+    // stream push, control overtakes queued stream items, and stream items
+    // go ahead of the droppable render slot.
+    #[test]
+    fn stream_lane_is_separate_from_render_slot_and_control() {
+        let writer = ClientWriter::test_queued(STREAM_LANE_MAX_BYTES);
+        writer.test_fill_render(b"render".to_vec());
+        assert!(matches!(
+            writer.render.try_send(b"second render".to_vec()),
+            Err(TrySendError::Full(_))
+        ));
+
+        writer
+            .stream
+            .try_push(lane_bytes(0, b"stream"))
+            .expect("a full render slot does not block the stream lane");
+        writer.control.send(b"control".to_vec()).unwrap();
+
+        assert_eq!(
+            writer.test_pop_writes(),
+            vec![
+                TestWrite::Control(b"control".to_vec()),
+                TestWrite::Stream(frame_server_message(&ServerMessage::StreamBytes {
+                    offset: 0,
+                    bytes: b"stream".to_vec(),
+                })),
+                TestWrite::Render(b"render".to_vec()),
+            ]
+        );
+    }
+
+    // Overflow -> needs-snapshot: a push past the budget is refused without
+    // blocking, marking the lane overflowed drops what is queued and refuses
+    // pushes, the writer asks for a resync exactly once, and a reset with a
+    // Snapshot accepts pushes again.
+    #[test]
+    fn stream_lane_overflow_marks_resync_and_drops_queue() {
+        let lane = ClientStreamWriter::test_with_budget(16);
+        lane.try_push(lane_bytes(0, b"0123456789")).unwrap();
+        assert_eq!(
+            lane.try_push(lane_bytes(10, b"0123456789")),
+            Err(StreamPushError::Full)
+        );
+
+        lane.mark_overflowed();
+        assert_eq!(
+            lane.try_push(lane_bytes(10, b"x")),
+            Err(StreamPushError::Full),
+            "an overflowed lane refuses pushes until it is reset"
+        );
+        assert_eq!(lane.test_next(), Some(ClientWriteItem::StreamResyncNeeded));
+        assert_eq!(lane.test_next(), None, "the resync is requested once");
+        lane.mark_overflowed();
+        assert_eq!(
+            lane.test_next(),
+            None,
+            "still waiting for the same Snapshot"
+        );
+
+        lane.reset_with_snapshot(lane_snapshot(40, b"replay"))
+            .unwrap();
+        lane.try_push(lane_bytes(40, b"after")).unwrap();
+        assert_eq!(
+            lane.test_next(),
+            Some(ClientWriteItem::Stream(StreamLaneItem::Snapshot(Box::new(
+                lane_snapshot(40, b"replay")
+            ))))
+        );
+        assert_eq!(
+            lane.test_next(),
+            Some(ClientWriteItem::Stream(lane_bytes(40, b"after")))
+        );
+        assert_eq!(lane.test_next(), None);
+
+        // A later overflow owes another resync.
+        lane.mark_overflowed();
+        assert_eq!(lane.test_next(), Some(ClientWriteItem::StreamResyncNeeded));
+    }
+
+    // Snapshots and history chunks are always queued, even over budget, and
+    // a dead writer turns every push into Disconnected.
+    #[test]
+    fn stream_lane_accepts_snapshots_over_budget_and_reports_disconnect() {
+        let lane = ClientStreamWriter::test_with_budget(4);
+        lane.push_snapshot(lane_snapshot(0, b"bigger than the budget"))
+            .unwrap();
+        lane.push_history_chunk(StreamHistoryChunk {
+            before_row: 10,
+            first_row: 5,
+            oldest_row: 0,
+            history_epoch: 1,
+            rows: 5,
+            ansi: b"history rows".to_vec(),
+        })
+        .unwrap();
+        assert_eq!(
+            lane.try_push(lane_bytes(0, b"x")),
+            Err(StreamPushError::Full)
+        );
+
+        lane.queue.close_writer();
+        assert_eq!(
+            lane.try_push(lane_bytes(0, b"x")),
+            Err(StreamPushError::Disconnected)
+        );
+        assert_eq!(
+            lane.push_snapshot(lane_snapshot(0, b"")),
+            Err(StreamPushError::Disconnected)
+        );
+        assert_eq!(
+            lane.reset_with_snapshot(lane_snapshot(0, b"")),
+            Err(StreamPushError::Disconnected)
+        );
+    }
+
+    // Contiguous small pushes coalesce into one queued item, anything else
+    // starts a new one, and the writer merges a contiguous burst into frames
+    // of at most 64 KiB, splitting a larger item, with every offset kept.
+    #[test]
+    fn stream_lane_coalesces_contiguous_bytes_and_keeps_offsets() {
+        let lane = ClientStreamWriter::test_with_budget(STREAM_LANE_MAX_BYTES);
+        lane.try_push(lane_bytes(0, b"ab")).unwrap();
+        lane.try_push(lane_bytes(2, b"cd")).unwrap();
+        lane.try_push(StreamLaneItem::Event {
+            offset: 4,
+            event: crate::protocol::StreamEvent::ColorScheme { light: Some(true) },
+        })
+        .unwrap();
+        lane.try_push(lane_bytes(4, b"ef")).unwrap();
+        // A gap (a resync elsewhere would be the only cause) is never merged.
+        lane.try_push(lane_bytes(100, b"gh")).unwrap();
+        {
+            let state = lane.queue.lock_state();
+            assert_eq!(state.stream.len(), 4, "ab+cd coalesced, event split them");
+            assert_eq!(
+                state.stream_bytes,
+                8 + StreamLaneItem::Event {
+                    offset: 0,
+                    event: crate::protocol::StreamEvent::ColorScheme { light: None },
+                }
+                .budget_bytes()
+            );
+        }
+        assert_eq!(
+            lane.test_next(),
+            Some(ClientWriteItem::Stream(lane_bytes(0, b"abcd")))
+        );
+        assert!(matches!(
+            lane.test_next(),
+            Some(ClientWriteItem::Stream(StreamLaneItem::Event {
+                offset: 4,
+                ..
+            }))
+        ));
+        assert_eq!(
+            lane.test_next(),
+            Some(ClientWriteItem::Stream(lane_bytes(4, b"ef")))
+        );
+        assert_eq!(
+            lane.test_next(),
+            Some(ClientWriteItem::Stream(lane_bytes(100, b"gh")))
+        );
+        assert_eq!(lane.queue.lock_state().stream_bytes, 0);
+
+        // Coalescing stops once the last item reaches 16 KiB.
+        let big = vec![b'x'; STREAM_COALESCE_BYTES];
+        lane.try_push(lane_bytes(1000, &big)).unwrap();
+        lane.try_push(lane_bytes(1000 + big.len() as u64, b"y"))
+            .unwrap();
+        assert_eq!(lane.queue.lock_state().stream.len(), 2);
+        // ... but the writer still sends both as one frame.
+        let mut expected = big.clone();
+        expected.push(b'y');
+        assert_eq!(
+            lane.test_next(),
+            Some(ClientWriteItem::Stream(lane_bytes(1000, &expected)))
+        );
+
+        // A burst of 5 x 16 KiB goes out as 64 KiB, then the rest.
+        let chunk: Vec<u8> = (0..STREAM_COALESCE_BYTES).map(|i| i as u8).collect();
+        let mut all = Vec::new();
+        for i in 0..5u64 {
+            lane.try_push(lane_bytes(i * chunk.len() as u64, &chunk))
+                .unwrap();
+            all.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            lane.test_next(),
+            Some(ClientWriteItem::Stream(lane_bytes(
+                0,
+                &all[..STREAM_FRAME_MAX_BYTES]
+            )))
+        );
+        assert_eq!(
+            lane.test_next(),
+            Some(ClientWriteItem::Stream(lane_bytes(
+                STREAM_FRAME_MAX_BYTES as u64,
+                &all[STREAM_FRAME_MAX_BYTES..]
+            )))
+        );
+
+        // One item over 64 KiB is split at the frame size.
+        let huge: Vec<u8> = (0..STREAM_FRAME_MAX_BYTES * 2 + 3)
+            .map(|i| (i % 251) as u8)
+            .collect();
+        lane.try_push(lane_bytes(7, &huge)).unwrap();
+        let mut offset = 7;
+        let mut rebuilt = Vec::new();
+        while let Some(ClientWriteItem::Stream(StreamLaneItem::Bytes {
+            offset: item_offset,
+            bytes,
+        })) = lane.test_next()
+        {
+            assert_eq!(
+                item_offset, offset,
+                "offsets stay contiguous across a split"
+            );
+            assert!(bytes.len() <= STREAM_FRAME_MAX_BYTES);
+            offset += bytes.len() as u64;
+            rebuilt.extend_from_slice(&bytes);
+        }
+        assert_eq!(rebuilt, huge);
+        assert_eq!(lane.queue.lock_state().stream_bytes, 0);
+    }
+
+    // The real writer loop frames stream items as their wire messages, in
+    // order, and turns a drained overflowed lane into one StreamResync for
+    // the main loop (with the window unchanged).
+    #[test]
+    fn client_writer_frames_stream_items_and_nudges_resync_on_overflow() {
+        let (mut client_stream, server_stream, _path) = local_stream_pair("client-writer-stream");
+        let (writer, queue) = test_queue_writer();
+        writer
+            .stream
+            .push_snapshot(lane_snapshot(5, b"replay"))
+            .unwrap();
+        writer.stream.try_push(lane_bytes(5, b"one ")).unwrap();
+        writer.stream.try_push(lane_bytes(9, b"two")).unwrap();
+
+        let (server_event_tx, mut server_event_rx) = mpsc::channel(4);
+        let handle = std::thread::spawn(move || {
+            client_writer_loop(server_stream, 9, queue, server_event_tx);
+        });
+
+        let read = |stream: &mut LocalStream| -> ServerMessage {
+            protocol::read_message(stream, MAX_FRAME_SIZE).expect("read stream frame")
+        };
+        assert_eq!(
+            read(&mut client_stream),
+            ServerMessage::StreamSnapshot(Box::new(lane_snapshot(5, b"replay")))
+        );
+        assert_eq!(
+            read(&mut client_stream),
+            ServerMessage::StreamBytes {
+                offset: 5,
+                bytes: b"one two".to_vec(),
+            }
+        );
+
+        writer.stream.mark_overflowed();
+        match recv_server_event(&mut server_event_rx, "resync nudge") {
+            ServerEvent::StreamResync {
+                client_id: 9,
+                history_rows: 0,
+            } => {}
+            other => panic!("expected StreamResync, got {other:?}"),
+        }
+        writer
+            .stream
+            .reset_with_snapshot(lane_snapshot(50, b""))
+            .unwrap();
+        assert_eq!(
+            read(&mut client_stream),
+            ServerMessage::StreamSnapshot(Box::new(lane_snapshot(50, b"")))
+        );
+        assert!(
+            server_event_rx.try_recv().is_err(),
+            "one nudge per overflow"
+        );
+
+        drop(writer);
+        handle.join().expect("writer exits after senders drop");
+    }
+
+    /// Measures what one stream push costs the PTY reader while the writer
+    /// thread drains concurrently, over six clients at once. The decision rule
+    /// for the queue mutex is p99 <= 20 us. Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement; run explicitly"]
+    fn stream_lane_push_cost_under_load() {
+        const CLIENTS: usize = 6;
+        const PUSHES: usize = 200_000;
+        let sizes = [1usize, 7, 64, 512, 4096];
+        let handles: Vec<_> = (0..CLIENTS)
+            .map(|client| {
+                std::thread::spawn(move || {
+                    let (writer, queue) = test_queue_writer();
+                    let stop = Arc::new(AtomicBool::new(false));
+                    let drain_stop = stop.clone();
+                    let drain = std::thread::spawn(move || {
+                        let mut framed = 0usize;
+                        while !drain_stop.load(Ordering::Relaxed) {
+                            let item = {
+                                let mut state = queue.lock_state();
+                                queue.next_item(&mut state)
+                            };
+                            match item {
+                                Some(ClientWriteItem::Stream(item)) => {
+                                    framed += frame_stream_item(item).unwrap().len();
+                                }
+                                Some(_) => {}
+                                None => std::thread::yield_now(),
+                            }
+                        }
+                        framed
+                    });
+                    let mut samples = Vec::with_capacity(PUSHES);
+                    let mut offset = 0u64;
+                    let mut refused = 0usize;
+                    for i in 0..PUSHES {
+                        let size = sizes[(i + client) % sizes.len()];
+                        let item = StreamLaneItem::Bytes {
+                            offset,
+                            bytes: bytes::Bytes::from(vec![b'x'; size]),
+                        };
+                        let start = std::time::Instant::now();
+                        let result = writer.stream.try_push(item);
+                        samples.push(start.elapsed().as_nanos() as u64);
+                        match result {
+                            Ok(()) => offset += size as u64,
+                            Err(_) => {
+                                refused += 1;
+                                writer
+                                    .stream
+                                    .reset_with_snapshot(lane_snapshot(offset, b""))
+                                    .ok();
+                            }
+                        }
+                    }
+                    stop.store(true, Ordering::Relaxed);
+                    let framed = drain.join().unwrap();
+                    (samples, refused, framed)
+                })
+            })
+            .collect();
+        let mut samples = Vec::new();
+        let mut refused = 0;
+        let mut framed = 0;
+        for handle in handles {
+            let (client_samples, client_refused, client_framed) = handle.join().unwrap();
+            samples.extend(client_samples);
+            refused += client_refused;
+            framed += client_framed;
+        }
+        samples.sort_unstable();
+        let pct = |p: f64| samples[((samples.len() as f64 * p) as usize).min(samples.len() - 1)];
+        println!(
+            "stream lane push cost over {} pushes ({CLIENTS} clients): p50 {} ns, p99 {} ns, p99.9 {} ns, max {} ns; refused {refused}; framed {framed} bytes",
+            samples.len(),
+            pct(0.50),
+            pct(0.99),
+            pct(0.999),
+            samples[samples.len() - 1],
+        );
+        assert!(
+            pct(0.99) <= 20_000,
+            "p99 push over 20 us: switch to a lock-free ring"
+        );
     }
 
     #[test]

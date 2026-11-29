@@ -8,9 +8,6 @@
 //! lock, at the same place as the VT mutation it mirrors, so a Snapshot taken
 //! under that lock at offset N is followed by exactly the bytes from N.
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
-
 use bytes::Bytes;
 
 use crate::protocol::{
@@ -81,123 +78,133 @@ pub(crate) trait StreamLane: Send + std::fmt::Debug {
     fn mark_overflowed(&self);
 }
 
-/// Budget of the in-memory sink, in queued bytes.
-pub(crate) const STREAM_SINK_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// A test lane: the same contract as a client's stream lane, without a
+/// writer, so pane tests can read what the tee queued.
+#[cfg(test)]
+mod test_lane {
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
 
-/// A bounded in-memory lane. The client writer drains it.
-#[derive(Debug, Clone)]
-pub(crate) struct StreamSink {
-    state: Arc<Mutex<StreamSinkState>>,
-}
+    use super::{StreamHistoryChunk, StreamLane, StreamLaneItem, StreamPushError};
+    use crate::protocol::StreamSnapshot;
 
-#[derive(Debug)]
-struct StreamSinkState {
-    items: VecDeque<StreamLaneItem>,
-    queued_bytes: usize,
-    budget: usize,
-    overflowed: bool,
-    closed: bool,
-}
+    /// Budget of the in-memory sink, in queued bytes.
+    const STREAM_SINK_MAX_BYTES: usize = 4 * 1024 * 1024;
 
-impl Default for StreamSink {
-    fn default() -> Self {
-        Self::with_budget(STREAM_SINK_MAX_BYTES)
+    /// A bounded in-memory lane that tests drain directly.
+    #[derive(Debug, Clone)]
+    pub(crate) struct StreamSink {
+        state: Arc<Mutex<StreamSinkState>>,
     }
-}
 
-impl StreamSink {
-    pub(crate) fn with_budget(budget: usize) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(StreamSinkState {
-                items: VecDeque::new(),
-                queued_bytes: 0,
-                budget,
-                overflowed: false,
-                closed: false,
-            })),
+    #[derive(Debug)]
+    struct StreamSinkState {
+        items: VecDeque<StreamLaneItem>,
+        queued_bytes: usize,
+        budget: usize,
+        overflowed: bool,
+        closed: bool,
+    }
+
+    impl Default for StreamSink {
+        fn default() -> Self {
+            Self::with_budget(STREAM_SINK_MAX_BYTES)
         }
     }
 
-    /// Takes every queued item, oldest first.
-    #[cfg_attr(not(test), allow(dead_code))] // drained by the client writer
-    pub(crate) fn drain(&self) -> Vec<StreamLaneItem> {
-        let mut state = self.lock();
-        state.queued_bytes = 0;
-        state.items.drain(..).collect()
-    }
-
-    /// Whether the lane dropped its queue and waits for a Snapshot.
-    #[cfg(test)]
-    pub(crate) fn is_overflowed(&self) -> bool {
-        self.lock().overflowed
-    }
-
-    /// Refuses every later push with `Disconnected`.
-    #[cfg(test)]
-    pub(crate) fn close(&self) {
-        let mut state = self.lock();
-        state.closed = true;
-        state.items.clear();
-        state.queued_bytes = 0;
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, StreamSinkState> {
-        self.state
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
-    fn push_unbounded(&self, item: StreamLaneItem) -> Result<(), StreamPushError> {
-        let mut state = self.lock();
-        if state.closed {
-            return Err(StreamPushError::Disconnected);
+    impl StreamSink {
+        pub(crate) fn with_budget(budget: usize) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(StreamSinkState {
+                    items: VecDeque::new(),
+                    queued_bytes: 0,
+                    budget,
+                    overflowed: false,
+                    closed: false,
+                })),
+            }
         }
-        state.queued_bytes += item.budget_bytes();
-        state.items.push_back(item);
-        Ok(())
-    }
-}
 
-impl StreamLane for StreamSink {
-    fn try_push(&self, item: StreamLaneItem) -> Result<(), StreamPushError> {
-        let mut state = self.lock();
-        if state.closed {
-            return Err(StreamPushError::Disconnected);
+        /// Takes every queued item, oldest first.
+        pub(crate) fn drain(&self) -> Vec<StreamLaneItem> {
+            let mut state = self.lock();
+            state.queued_bytes = 0;
+            state.items.drain(..).collect()
         }
-        let size = item.budget_bytes();
-        if state.overflowed || state.queued_bytes + size > state.budget {
-            return Err(StreamPushError::Full);
+
+        /// Whether the lane dropped its queue and waits for a Snapshot.
+        pub(crate) fn is_overflowed(&self) -> bool {
+            self.lock().overflowed
         }
-        state.queued_bytes += size;
-        state.items.push_back(item);
-        Ok(())
+
+        /// Refuses every later push with `Disconnected`.
+        pub(crate) fn close(&self) {
+            let mut state = self.lock();
+            state.closed = true;
+            state.items.clear();
+            state.queued_bytes = 0;
+        }
+
+        fn lock(&self) -> std::sync::MutexGuard<'_, StreamSinkState> {
+            self.state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        fn push_unbounded(&self, item: StreamLaneItem) -> Result<(), StreamPushError> {
+            let mut state = self.lock();
+            if state.closed {
+                return Err(StreamPushError::Disconnected);
+            }
+            state.queued_bytes += item.budget_bytes();
+            state.items.push_back(item);
+            Ok(())
+        }
     }
 
-    fn push_snapshot(&self, snapshot: StreamSnapshot) -> Result<(), StreamPushError> {
-        self.push_unbounded(StreamLaneItem::Snapshot(Box::new(snapshot)))
-    }
+    impl StreamLane for StreamSink {
+        fn try_push(&self, item: StreamLaneItem) -> Result<(), StreamPushError> {
+            let mut state = self.lock();
+            if state.closed {
+                return Err(StreamPushError::Disconnected);
+            }
+            let size = item.budget_bytes();
+            if state.overflowed || state.queued_bytes + size > state.budget {
+                return Err(StreamPushError::Full);
+            }
+            state.queued_bytes += size;
+            state.items.push_back(item);
+            Ok(())
+        }
 
-    fn push_history_chunk(&self, chunk: StreamHistoryChunk) -> Result<(), StreamPushError> {
-        self.push_unbounded(StreamLaneItem::HistoryChunk(chunk))
-    }
+        fn push_snapshot(&self, snapshot: StreamSnapshot) -> Result<(), StreamPushError> {
+            self.push_unbounded(StreamLaneItem::Snapshot(Box::new(snapshot)))
+        }
 
-    fn reset_with_snapshot(&self, snapshot: StreamSnapshot) -> Result<(), StreamPushError> {
-        {
+        fn push_history_chunk(&self, chunk: StreamHistoryChunk) -> Result<(), StreamPushError> {
+            self.push_unbounded(StreamLaneItem::HistoryChunk(chunk))
+        }
+
+        fn reset_with_snapshot(&self, snapshot: StreamSnapshot) -> Result<(), StreamPushError> {
+            {
+                let mut state = self.lock();
+                state.items.clear();
+                state.queued_bytes = 0;
+                state.overflowed = false;
+            }
+            self.push_snapshot(snapshot)
+        }
+
+        fn mark_overflowed(&self) {
             let mut state = self.lock();
             state.items.clear();
             state.queued_bytes = 0;
-            state.overflowed = false;
+            state.overflowed = true;
         }
-        self.push_snapshot(snapshot)
-    }
-
-    fn mark_overflowed(&self) {
-        let mut state = self.lock();
-        state.items.clear();
-        state.queued_bytes = 0;
-        state.overflowed = true;
     }
 }
+#[cfg(test)]
+pub(crate) use test_lane::StreamSink;
 
 /// History rows a Snapshot carries: the subscriber's window, cut to what the
 /// cell budget leaves after the screen. The screen is always sent whole, so a

@@ -1,4 +1,4 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream subscription plumbing on the pane runtime.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream subscription plumbing and a direct input handle on the pane runtime.
 use std::cell::Cell;
 use std::io;
 use std::path::Path;
@@ -1691,6 +1691,53 @@ impl PaneRuntimeIo {
                 });
                 Ok(reply_rx)
             }
+        }
+    }
+}
+
+/// The bytes a paste of `text` sends: prepared for the platform PTY, and in
+/// bracketed-paste markers only when the pane enabled them.
+fn paste_payload_for(terminal: &PaneTerminal, text: String) -> Bytes {
+    let text = crate::platform::prepare_paste_text_for_pty(text);
+    let payload = if terminal.bracketed_paste_enabled() {
+        format!("\x1b[200~{text}\x1b[201~")
+    } else {
+        text
+    };
+    Bytes::from(payload)
+}
+
+enum StreamInputIo {
+    Actor(PtyIoActorHandle),
+    #[cfg(test)]
+    TestChannel(mpsc::Sender<Bytes>),
+}
+
+/// A byte stream client's input path into one pane. It is used from the
+/// client's reader thread: input reaches the PTY writer without waiting for
+/// the main loop.
+pub(crate) struct StreamInput {
+    io: StreamInputIo,
+    terminal: Arc<PaneTerminal>,
+}
+
+impl StreamInput {
+    /// Writes one input message like terminal attach input, except that it
+    /// leaves the server-side viewport alone: a stream client scrolls its own
+    /// view. A complete bracketed paste is re-encoded for the pane; a full or
+    /// closed writer drops the bytes.
+    pub(crate) fn send(&self, data: Vec<u8>) {
+        let bytes = match crate::raw_input::complete_text_bracketed_paste(&data) {
+            Some(text) => paste_payload_for(&self.terminal, text.to_owned()),
+            None => Bytes::from(data),
+        };
+        let result = match &self.io {
+            StreamInputIo::Actor(actor) => actor.try_write_user_input(bytes),
+            #[cfg(test)]
+            StreamInputIo::TestChannel(sender) => sender.try_send(bytes),
+        };
+        if let Err(err) = result {
+            warn!(err = %err, "byte stream input dropped");
         }
     }
 }
@@ -3741,14 +3788,21 @@ impl PaneRuntime {
     }
 
     fn paste_payload(&self, text: String) -> Bytes {
-        let text = crate::platform::prepare_paste_text_for_pty(text);
-        let bracketed = self.bracketed_paste_enabled();
-        let payload = if bracketed {
-            format!("\x1b[200~{text}\x1b[201~")
-        } else {
-            text
+        paste_payload_for(&self.terminal, text)
+    }
+
+    /// A handle that writes a byte stream client's input straight to this
+    /// pane's PTY writer from any thread, without the main loop.
+    pub(crate) fn stream_input_handle(&self) -> StreamInput {
+        let io = match &self.io {
+            PaneRuntimeIo::Actor(actor) => StreamInputIo::Actor(actor.clone()),
+            #[cfg(test)]
+            PaneRuntimeIo::TestChannel { sender, .. } => StreamInputIo::TestChannel(sender.clone()),
         };
-        Bytes::from(payload)
+        StreamInput {
+            io,
+            terminal: self.terminal.clone(),
+        }
     }
 
     pub fn try_send_focus_event(&self, event: crate::ghostty::FocusEvent) -> bool {

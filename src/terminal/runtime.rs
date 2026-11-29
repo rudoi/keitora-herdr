@@ -1,4 +1,4 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream subscription plumbing on the terminal runtime.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream subscription and direct input plumbing on the terminal runtime.
 use std::sync::Arc;
 
 use crate::render_signal::RenderSignal;
@@ -303,6 +303,10 @@ impl TerminalRuntime {
 
     pub(crate) fn stream_history_chunk(&self, client_id: u64, before_row: u64, rows: u16) -> bool {
         self.0.stream_history_chunk(client_id, before_row, rows)
+    }
+
+    pub(crate) fn stream_input_handle(&self) -> crate::pane::StreamInput {
+        self.0.stream_input_handle()
     }
 
     pub fn set_scroll_offset_from_bottom(&self, lines: usize) {

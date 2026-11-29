@@ -8335,16 +8335,74 @@ fn no_handle_internal_event_bypass_in_module() {
     );
 }
 
+/// A byte stream test client. Its writer has no writer thread: `writes`
+/// takes what that thread would write next, in its priority order, framed
+/// exactly as on the socket.
 struct StreamTestClient {
-    control: std::sync::mpsc::Receiver<Vec<u8>>,
-    render: std::sync::mpsc::Receiver<Vec<u8>>,
+    writer: ClientWriter,
     input: crate::server::client_transport::StreamInputSlot,
 }
 
-struct NullStreamSink;
+/// One decoded write of a stream test client.
+#[derive(Debug)]
+enum StreamTestWrite {
+    Control(ServerMessage),
+    Render,
+    Stream(ServerMessage),
+    /// The writer would nudge the main loop with `StreamResync`.
+    ResyncNeeded,
+}
 
-impl crate::server::client_transport::StreamInputSink for NullStreamSink {
-    fn send(&self, _data: Vec<u8>) {}
+impl StreamTestClient {
+    fn writes(&self) -> Vec<StreamTestWrite> {
+        use crate::server::client_transport::TestWrite;
+        self.writer
+            .test_pop_writes()
+            .into_iter()
+            .map(|write| match write {
+                TestWrite::Control(bytes) => StreamTestWrite::Control(read_server_message(bytes)),
+                TestWrite::Render(_) => StreamTestWrite::Render,
+                TestWrite::Stream(bytes) => StreamTestWrite::Stream(read_server_message(bytes)),
+                TestWrite::StreamResyncNeeded => StreamTestWrite::ResyncNeeded,
+            })
+            .collect()
+    }
+
+    /// The control messages written now; other writes are discarded.
+    fn control_messages(&self) -> Vec<ServerMessage> {
+        self.writes()
+            .into_iter()
+            .filter_map(|write| match write {
+                StreamTestWrite::Control(message) => Some(message),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The stream messages written now. Any other write fails the test.
+    fn stream_messages(&self) -> Vec<ServerMessage> {
+        self.writes()
+            .into_iter()
+            .map(|write| match write {
+                StreamTestWrite::Stream(message) => message,
+                other => panic!("expected only stream writes, got {other:?}"),
+            })
+            .collect()
+    }
+
+    fn stream_ended(&self) -> protocol::StreamEndReason {
+        match &self.control_messages()[..] {
+            [ServerMessage::StreamEnded { reason }] => *reason,
+            other => panic!("expected one StreamEnded, got {other:?}"),
+        }
+    }
+
+    fn shutdown_reason(&self) -> Option<String> {
+        match self.control_messages().as_slice() {
+            [ServerMessage::ServerShutdown { reason }] => reason.clone(),
+            other => panic!("expected one ServerShutdown, got {other:?}"),
+        }
+    }
 }
 
 fn connect_stream_test_client(
@@ -8353,7 +8411,23 @@ fn connect_stream_test_client(
     target: &str,
     takeover: bool,
 ) -> StreamTestClient {
-    let (writer, control, render) = test_client_writer();
+    connect_stream_test_client_with_budget(
+        server,
+        client_id,
+        target,
+        takeover,
+        crate::server::client_transport::STREAM_LANE_MAX_BYTES,
+    )
+}
+
+fn connect_stream_test_client_with_budget(
+    server: &mut HeadlessServer,
+    client_id: u64,
+    target: &str,
+    takeover: bool,
+    stream_budget: usize,
+) -> StreamTestClient {
+    let writer = ClientWriter::test_queued(stream_budget);
     let input = crate::server::client_transport::StreamInputSlot::default();
     assert!(
         !server.handle_server_event(ServerEvent::ClientStreamConnected {
@@ -8365,27 +8439,39 @@ fn connect_stream_test_client(
             cell_width_px: 8,
             cell_height_px: 16,
             history_rows: 500,
-            writer,
+            writer: writer.clone(),
             input: input.clone(),
         }),
         "a stream connection never needs a render"
     );
-    // Stands in for the pane's input handle so the tests can see it cleared.
-    if server.clients.contains_key(&client_id) {
-        input.set(Box::new(NullStreamSink));
-    }
-    StreamTestClient {
-        control,
-        render,
-        input,
+    StreamTestClient { writer, input }
+}
+
+fn stream_snapshot(message: &ServerMessage) -> &protocol::StreamSnapshot {
+    match message {
+        ServerMessage::StreamSnapshot(snapshot) => snapshot,
+        other => panic!("expected a StreamSnapshot, got {other:?}"),
     }
 }
 
-fn read_stream_ended(bytes: Vec<u8>) -> protocol::StreamEndReason {
-    match read_server_message(bytes) {
-        ServerMessage::StreamEnded { reason } => reason,
-        other => panic!("expected StreamEnded, got {other:?}"),
+/// Inserts a test runtime for `terminal_id` whose PTY input the test reads.
+fn insert_stream_input_runtime(
+    server: &mut HeadlessServer,
+    terminal_id: &crate::terminal::TerminalId,
+    bytes: &[u8],
+) -> mpsc::Receiver<Bytes> {
+    let (runtime, input_rx) =
+        crate::terminal::TerminalRuntime::test_with_channel_and_scrollback_bytes(
+            80, 24, 1_000_000, bytes, 16,
+        );
+    if let Some(old) = server
+        .app
+        .terminal_runtimes
+        .insert(terminal_id.clone(), runtime)
+    {
+        old.shutdown();
     }
+    input_rx
 }
 
 fn assert_stream_controller(server: &HeadlessServer, client_id: u64, terminal_id: &str) {
@@ -8423,7 +8509,10 @@ fn stream_connect_registers_controller_by_pane_target() {
                 .pixel_size(),
             Some((800, 480))
         );
-        assert!(client.control.try_recv().is_err(), "nothing sent yet");
+        assert!(
+            client.control_messages().is_empty(),
+            "no control message for a successful connect"
+        );
     });
 }
 
@@ -8436,7 +8525,7 @@ fn stream_connect_to_unknown_target_ends_with_pane_not_found() {
         assert!(!server.clients.contains_key(&7));
         assert!(server.terminal_attach_owners.is_empty());
         assert_eq!(
-            read_stream_ended(client.control.recv().unwrap()),
+            client.stream_ended(),
             protocol::StreamEndReason::PaneNotFound
         );
     });
@@ -8451,11 +8540,9 @@ fn stream_connect_during_handoff_is_told_to_retry() {
         let client = connect_stream_test_client(server, 7, &terminal_id, false);
 
         assert!(!server.clients.contains_key(&7));
-        assert!(matches!(
-            read_server_message(client.control.recv().unwrap()),
-            ServerMessage::ServerShutdown { reason: Some(reason) }
-                if reason.contains("live update in progress")
-        ));
+        assert!(client
+            .shutdown_reason()
+            .is_some_and(|reason| reason.contains("live update in progress")));
     });
 }
 
@@ -8478,7 +8565,7 @@ fn stream_takeover_replaces_attach_controller_and_vice_versa() {
         assert!(!server.clients.contains_key(&8));
         assert_eq!(server.terminal_attach_owners.get(&terminal_id), Some(&7));
         assert_eq!(
-            read_server_shutdown_reason(refused.control.recv().unwrap()),
+            refused.shutdown_reason(),
             Some("terminal already has a controller; retry with takeover".to_owned())
         );
 
@@ -8494,10 +8581,7 @@ fn stream_takeover_replaces_attach_controller_and_vice_versa() {
         let second_stream = connect_stream_test_client(server, 10, &terminal_id, true);
         assert!(!server.clients.contains_key(&9));
         assert!(!stream.input.is_set(), "evicted stream must not type");
-        assert_eq!(
-            read_stream_ended(stream.control.recv().unwrap()),
-            protocol::StreamEndReason::TakenOver
-        );
+        assert_eq!(stream.stream_ended(), protocol::StreamEndReason::TakenOver);
         assert_stream_controller(server, 10, &terminal_id);
 
         connect_pending_terminal_client(server, 11);
@@ -8524,7 +8608,7 @@ fn stream_takeover_replaces_attach_controller_and_vice_versa() {
             "evicted stream must not type"
         );
         assert_eq!(
-            read_stream_ended(second_stream.control.recv().unwrap()),
+            second_stream.stream_ended(),
             protocol::StreamEndReason::TakenOver
         );
         assert_eq!(server.terminal_attach_owners.get(&terminal_id), Some(&12));
@@ -8539,8 +8623,7 @@ fn stream_disconnect_clears_ownership_locks_and_subscription() {
         let client = connect_stream_test_client(server, 7, &terminal_id_string, false);
         assert_stream_controller(server, 7, &terminal_id_string);
 
-        let lane = server.clients[&7].stream.as_ref().unwrap().lane.clone();
-        lane.drain();
+        client.writes();
 
         assert!(server.handle_server_event(ServerEvent::ClientDisconnected { client_id: 7 }));
 
@@ -8558,7 +8641,10 @@ fn stream_disconnect_clears_ownership_locks_and_subscription() {
             .get(&terminal_id)
             .unwrap()
             .test_process_pty_bytes(b"after the client left\r\n");
-        assert!(lane.drain().is_empty(), "the pane no longer streams to it");
+        assert!(
+            client.writes().is_empty(),
+            "the pane no longer streams to it"
+        );
     });
 }
 
@@ -8572,8 +8658,7 @@ fn stream_connect_subscribes_after_resize_and_sends_snapshot_first() {
         runtime.test_process_pty_bytes(b"before connect\r\n");
         assert_ne!(runtime.current_size(), (30, 100));
 
-        let _client = connect_stream_test_client(server, 7, &terminal_id_string, false);
-        let lane = server.clients[&7].stream.as_ref().unwrap().lane.clone();
+        let client = connect_stream_test_client(server, 7, &terminal_id_string, false);
         server
             .app
             .terminal_runtimes
@@ -8581,10 +8666,8 @@ fn stream_connect_subscribes_after_resize_and_sends_snapshot_first() {
             .unwrap()
             .test_process_pty_bytes(b"after connect");
 
-        let items = lane.drain();
-        let crate::pane::stream::StreamLaneItem::Snapshot(snapshot) = &items[0] else {
-            panic!("expected a Snapshot first, got {items:?}");
-        };
+        let messages = client.stream_messages();
+        let snapshot = stream_snapshot(&messages[0]);
         assert_eq!(snapshot.reason, protocol::StreamSnapshotReason::Subscribe);
         assert_eq!((snapshot.cols, snapshot.rows), (100, 30));
         let protocol::StreamSnapshotPayload::VtReplay { state, ansi } = &snapshot.payload;
@@ -8592,10 +8675,10 @@ fn stream_connect_subscribes_after_resize_and_sends_snapshot_first() {
         assert_eq!(state.window_rows, 500);
         assert!(String::from_utf8_lossy(ansi).contains("before connect"));
         assert_eq!(
-            items[1..],
-            [crate::pane::stream::StreamLaneItem::Bytes {
+            messages[1..],
+            [ServerMessage::StreamBytes {
                 offset: snapshot.offset,
-                bytes: bytes::Bytes::from_static(b"after connect"),
+                bytes: b"after connect".to_vec(),
             }]
         );
     });
@@ -8610,23 +8693,23 @@ fn stream_resync_and_history_requests_reach_the_pane() {
             terminal_id.clone(),
             crate::terminal::TerminalRuntime::test_with_scrollback_bytes(80, 24, 10_000_000, b""),
         );
-        let _client = connect_stream_test_client(server, 7, &terminal_id_string, false);
-        let lane = server.clients[&7].stream.as_ref().unwrap().lane.clone();
+        let client = connect_stream_test_client(server, 7, &terminal_id_string, false);
         let runtime = server.app.terminal_runtimes.get(&terminal_id).unwrap();
         for i in 0..200 {
             runtime.test_process_pty_bytes(format!("history {i}\r\n").as_bytes());
         }
-        lane.drain();
+        client.writes();
 
         assert!(!server.handle_server_event(ServerEvent::StreamResync {
             client_id: 7,
             history_rows: 50,
         }));
         assert_eq!(server.clients[&7].stream.as_ref().unwrap().history_rows, 50);
-        let items = lane.drain();
-        let [crate::pane::stream::StreamLaneItem::Snapshot(snapshot)] = &items[..] else {
-            panic!("expected exactly one Snapshot, got {items:?}");
+        let messages = client.stream_messages();
+        let [message] = &messages[..] else {
+            panic!("expected exactly one Snapshot, got {messages:?}");
         };
+        let snapshot = stream_snapshot(message);
         assert_eq!(snapshot.reason, protocol::StreamSnapshotReason::Requested);
         let protocol::StreamSnapshotPayload::VtReplay { state, .. } = &snapshot.payload;
         assert_eq!((state.window_rows, state.history_rows_sent), (50, 50));
@@ -8636,12 +8719,15 @@ fn stream_resync_and_history_requests_reach_the_pane() {
             before_row: state.history_first_row,
             rows: 20,
         }));
-        let items = lane.drain();
-        let [crate::pane::stream::StreamLaneItem::HistoryChunk(chunk)] = &items[..] else {
-            panic!("expected one history chunk, got {items:?}");
+        let messages = client.stream_messages();
+        let [ServerMessage::StreamHistoryChunk {
+            before_row, rows, ..
+        }] = &messages[..]
+        else {
+            panic!("expected one history chunk, got {messages:?}");
         };
-        assert_eq!(chunk.rows, 20);
-        assert_eq!(chunk.before_row, state.history_first_row);
+        assert_eq!(*rows, 20);
+        assert_eq!(*before_row, state.history_first_row);
     });
 }
 
@@ -8656,10 +8742,7 @@ fn stream_detach_sends_stream_ended_detached() {
 
         assert!(!server.clients.contains_key(&7));
         assert!(!client.input.is_set());
-        assert_eq!(
-            read_stream_ended(client.control.recv().unwrap()),
-            protocol::StreamEndReason::Detached
-        );
+        assert_eq!(client.stream_ended(), protocol::StreamEndReason::Detached);
     });
 }
 
@@ -8689,10 +8772,7 @@ fn stream_pane_removal_sends_stream_ended() {
         assert!(!server.clients.contains_key(&7));
         assert!(!server.terminal_attach_owners.contains_key(&terminal_id));
         assert!(!client.input.is_set());
-        assert_eq!(
-            read_stream_ended(client.control.recv().unwrap()),
-            protocol::StreamEndReason::PaneExited
-        );
+        assert_eq!(client.stream_ended(), protocol::StreamEndReason::PaneExited);
     });
 }
 
@@ -8715,7 +8795,10 @@ fn stream_pane_is_not_a_render_target_for_pty_output() {
             .test_process_pty_bytes(b"hello from the pane\r\n");
         server.render_and_stream();
         assert!(
-            client.render.try_recv().is_err(),
+            !client
+                .writes()
+                .iter()
+                .any(|write| matches!(write, StreamTestWrite::Render)),
             "no frame for a stream client"
         );
     });
@@ -8782,8 +8865,183 @@ fn stream_connect_resumes_pending_agent_before_subscribe() {
             .direct_attach_resize_locks
             .contains(&terminal_id));
         assert_eq!(
-            read_stream_ended(client.control.recv().unwrap()),
+            client.stream_ended(),
             protocol::StreamEndReason::PaneNotFound
         );
+    });
+}
+
+fn stream_pty(server: &HeadlessServer, terminal_id: &crate::terminal::TerminalId, bytes: &[u8]) {
+    server
+        .app
+        .terminal_runtimes
+        .get(terminal_id)
+        .unwrap()
+        .test_process_pty_bytes(bytes);
+}
+
+// A client that stops reading must never stall the pane: once its lane is
+// over budget the queue is dropped, the writer nudges the main loop once, and
+// the client gets a Snapshot at the current offset (skipping the dropped
+// bytes), then bytes contiguous from that Snapshot.
+#[test]
+fn stream_overflow_resyncs_with_a_snapshot_then_contiguous_bytes() {
+    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
+        let client = connect_stream_test_client_with_budget(
+            server,
+            7,
+            &terminal_id_string,
+            false,
+            16 * 1024,
+        );
+        stream_pty(server, &terminal_id, b"before the flood\r\n");
+        let messages = client.stream_messages();
+        let subscribe_offset = stream_snapshot(&messages[0]).offset;
+        assert_eq!(
+            messages[1..],
+            [ServerMessage::StreamBytes {
+                offset: subscribe_offset,
+                bytes: b"before the flood\r\n".to_vec(),
+            }]
+        );
+        let delivered_end = subscribe_offset + b"before the flood\r\n".len() as u64;
+
+        // The client stops reading while the pane floods past the budget.
+        for line in 0..2000 {
+            stream_pty(
+                server,
+                &terminal_id,
+                format!("flood line {line:04}\r\n").as_bytes(),
+            );
+        }
+        let writes = client.writes();
+        assert!(
+            matches!(writes[..], [StreamTestWrite::ResyncNeeded]),
+            "the queued bytes are dropped and a resync is owed, got {writes:?}"
+        );
+        assert!(client.writes().is_empty(), "the writer nudges only once");
+
+        // What the writer thread sends the main loop.
+        assert!(!server.handle_server_event(ServerEvent::StreamResync {
+            client_id: 7,
+            history_rows: 0,
+        }));
+        stream_pty(server, &terminal_id, b"after the resync");
+
+        let messages = client.stream_messages();
+        let resync = stream_snapshot(&messages[0]);
+        assert_eq!(resync.reason, protocol::StreamSnapshotReason::Overflow);
+        assert!(
+            resync.offset > delivered_end,
+            "the Snapshot skips the dropped bytes"
+        );
+        let protocol::StreamSnapshotPayload::VtReplay { ansi, state } = &resync.payload;
+        assert!(String::from_utf8_lossy(ansi).contains("flood line 1999"));
+        assert_eq!(
+            state.window_rows, 500,
+            "the overflow nudge keeps the window"
+        );
+        assert_eq!(
+            messages[1..],
+            [ServerMessage::StreamBytes {
+                offset: resync.offset,
+                bytes: b"after the resync".to_vec(),
+            }]
+        );
+    });
+}
+
+// A clear has no byte form: the subscriber is resynced through the same pull
+// path, and the Snapshot says the screen was invalidated.
+#[test]
+fn stream_clear_resyncs_with_an_invalidated_snapshot() {
+    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
+        let client = connect_stream_test_client(server, 7, &terminal_id_string, false);
+        stream_pty(server, &terminal_id, b"before the clear\r\n");
+        client.writes();
+
+        server
+            .app
+            .terminal_runtimes
+            .get(&terminal_id)
+            .unwrap()
+            .clear_screen()
+            .unwrap();
+        let writes = client.writes();
+        assert!(
+            matches!(writes[..], [StreamTestWrite::ResyncNeeded]),
+            "got {writes:?}"
+        );
+
+        assert!(!server.handle_server_event(ServerEvent::StreamResync {
+            client_id: 7,
+            history_rows: 0,
+        }));
+        let messages = client.stream_messages();
+        let [message] = &messages[..] else {
+            panic!("expected one Snapshot, got {messages:?}");
+        };
+        assert_eq!(
+            stream_snapshot(message).reason,
+            protocol::StreamSnapshotReason::Invalidated
+        );
+    });
+}
+
+// Stream input goes from the client's reader thread straight to the PTY
+// writer: it leaves the server-side viewport where it was (the client owns
+// its view), and a bracketed paste is re-encoded for the pane's paste mode.
+#[test]
+fn stream_input_does_not_scroll_reset_the_runtime() {
+    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
+        let mut history = Vec::new();
+        for line in 0..200 {
+            history.extend_from_slice(format!("line {line:03}\r\n").as_bytes());
+        }
+        let mut input_rx = insert_stream_input_runtime(server, &terminal_id, &history);
+        let client = connect_stream_test_client(server, 7, &terminal_id_string, false);
+        let runtime = server.app.terminal_runtimes.get(&terminal_id).unwrap();
+        runtime.scroll_up(4);
+        let scrolled = runtime.scroll_metrics();
+        assert_eq!(scrolled.expect("scroll metrics").offset_from_bottom, 4);
+
+        // What the client's read loop does with each Input message.
+        assert!(client.input.send(b"x".to_vec()));
+        assert!(client.input.send(b"\x1b[200~plain\x1b[201~".to_vec()));
+        runtime.test_process_pty_bytes(b"\x1b[?2004h");
+        assert!(client.input.send(b"\x1b[200~wrapped\x1b[201~".to_vec()));
+
+        assert_eq!(runtime.scroll_metrics(), scrolled, "no scroll reset");
+        assert_eq!(input_rx.try_recv().unwrap(), Bytes::from("x"));
+        assert_eq!(input_rx.try_recv().unwrap(), Bytes::from("plain"));
+        assert_eq!(
+            input_rx.try_recv().unwrap(),
+            Bytes::from("\x1b[200~wrapped\x1b[201~")
+        );
+        assert!(input_rx.try_recv().is_err());
+    });
+}
+
+// A controller that is taken over loses its input path before its stream
+// ends: whatever its reader thread still receives is dropped, while the new
+// controller types into the pane.
+#[test]
+fn evicted_stream_client_cannot_type_into_the_pane() {
+    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
+        let mut input_rx = insert_stream_input_runtime(server, &terminal_id, b"");
+        let first = connect_stream_test_client(server, 7, &terminal_id_string, false);
+        assert!(first.input.send(b"a".to_vec()));
+
+        let second = connect_stream_test_client(server, 8, &terminal_id_string, true);
+
+        assert_eq!(first.stream_ended(), protocol::StreamEndReason::TakenOver);
+        assert!(
+            !first.input.send(b"b".to_vec()),
+            "the evicted client's input is dropped"
+        );
+        assert!(second.input.send(b"c".to_vec()));
+        assert_eq!(input_rx.try_recv().unwrap(), Bytes::from("a"));
+        assert_eq!(input_rx.try_recv().unwrap(), Bytes::from("c"));
+        assert!(input_rx.try_recv().is_err());
     });
 }

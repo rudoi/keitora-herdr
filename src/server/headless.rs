@@ -1,4 +1,4 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream client registration, subscription and resync.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream client registration, subscription, resync and direct input.
 //! Headless server mode — runs the herdr event loop without a real terminal.
 //!
 //! The server:
@@ -1950,6 +1950,7 @@ impl HeadlessServer {
         }
 
         let stamp = self.allocate_activity_stamp();
+        let lane = writer.stream.clone();
         let mut connection = ClientConnection::new_with_mode(
             ClientConnectionMode::TerminalStream {
                 terminal_id: terminal_id.clone(),
@@ -1960,11 +1961,9 @@ impl HeadlessServer {
             protocol::RenderEncoding::ByteStream,
             Some(writer),
         );
-        let lane = crate::pane::stream::StreamSink::default();
         connection.stream = Some(crate::server::clients::StreamClientState {
             history_rows,
-            input,
-            lane: lane.clone(),
+            input: input.clone(),
         });
         self.clients.insert(client_id, connection);
         self.terminal_attach_owners
@@ -1998,7 +1997,11 @@ impl HeadlessServer {
             };
             self.end_byte_stream(client_id, reason);
             self.remove_client_and_resize_if_needed(client_id);
+            return false;
         }
+        // From here the client's reader thread writes input straight to the
+        // pane. Removal and takeover clear the slot before the stream ends.
+        input.set(Box::new(runtime.stream_input_handle()));
         false
     }
 

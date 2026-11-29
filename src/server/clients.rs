@@ -32,10 +32,6 @@ pub(crate) struct StreamClientState {
     pub(crate) history_rows: u16,
     /// Shared with the client's read loop; cleared before the stream ends.
     pub(crate) input: StreamInputSlot,
-    /// Where the pane's stream tee queues this client's Snapshot, bytes,
-    /// events and history chunks.
-    #[cfg_attr(not(test), allow(dead_code))] // drained by the client writer
-    pub(crate) lane: crate::pane::stream::StreamSink,
 }
 
 pub(crate) type RenderTarget = (
