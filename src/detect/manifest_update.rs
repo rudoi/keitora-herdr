@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): the default agent-detection catalog fetch is disabled.
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BTreeSet},
@@ -13,7 +14,8 @@ use serde::{Deserialize, Serialize};
 use super::{agent_label, parse_agent_label, Agent};
 
 pub(crate) const MANIFEST_ENGINE_VERSION: u32 = 3;
-const DEFAULT_CATALOG_URL: &str = "https://herdr.dev/agent-detection/index.toml";
+// keitora-herdr has no default catalog: without an explicit URL nothing is fetched.
+const DEFAULT_CATALOG_URL: &str = "";
 const CATALOG_URL_ENV: &str = "HERDR_AGENT_DETECTION_MANIFEST_CATALOG_URL";
 const MAX_FETCH_BYTES: usize = 256 * 1024;
 
@@ -507,6 +509,9 @@ fn catalog_url() -> String {
 }
 
 fn fetch_text(url: &str) -> Result<String, String> {
+    if url.is_empty() {
+        return Err("the agent-detection catalog has no URL in keitora-herdr".to_string());
+    }
     let max_fetch_bytes = MAX_FETCH_BYTES.to_string();
     let mut child = crate::noninteractive_process::curl_command()
         .args([

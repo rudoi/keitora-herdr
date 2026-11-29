@@ -1,5 +1,7 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): panes get the server's own dir first on PATH and the user's XDG dirs from the server's carriers.
+use std::ffi::OsString;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
@@ -25,10 +27,47 @@ pub(crate) const GROK_CONFIG_DIR_ENV_VAR: &str = "GROK_CONFIG_DIR";
 pub(crate) const GROK_HOME_ENV_VAR: &str = "GROK_HOME";
 pub(crate) const HERMES_HOME_ENV_VAR: &str = "HERMES_HOME";
 
+/// Server env vars carrying the user's own XDG dirs for panes, set by the app that runs this
+/// server in a home of its own: a non-empty value is the pane's `XDG_*`, an empty one removes it.
+pub(crate) const PANE_XDG_VARS: [(&str, &str); 2] = [
+    ("KEITORA_PANE_XDG_CONFIG_HOME", "XDG_CONFIG_HOME"),
+    ("KEITORA_PANE_XDG_STATE_HOME", "XDG_STATE_HOME"),
+];
+
 pub(crate) fn apply_pane_base_env(cmd: &mut CommandBuilder) {
     cmd.env(crate::api::SOCKET_PATH_ENV_VAR, crate::api::socket_path());
     if let Ok(executable) = crate::platform::launch_executable() {
+        prepend_pane_path(cmd, &executable);
         cmd.env("HERDR_BIN_PATH", executable);
+    }
+    apply_pane_xdg(cmd, |key| std::env::var_os(key));
+}
+
+/// Put the server's own directory first on the pane's `PATH`, so hooks and agents find this
+/// build before any other on the machine. Windows rebuilds a pane's `PATH` from the registry,
+/// so the server's own `PATH` alone would not reach it.
+fn prepend_pane_path(cmd: &mut CommandBuilder, executable: &Path) {
+    let Some(dir) = executable.parent() else {
+        return;
+    };
+    let current: OsString = cmd.get_env("PATH").map(OsString::from).unwrap_or_default();
+    let rest =
+        std::env::split_paths(&current).filter(|p| !p.as_os_str().is_empty() && p.as_path() != dir);
+    if let Ok(joined) = std::env::join_paths(std::iter::once(dir.to_path_buf()).chain(rest)) {
+        cmd.env("PATH", joined);
+    }
+}
+
+/// Give the pane the user's XDG dirs named by [`PANE_XDG_VARS`] in the server's env; without
+/// them the pane keeps what it inherited. The carrier vars never reach the pane.
+fn apply_pane_xdg(cmd: &mut CommandBuilder, server_env: impl Fn(&str) -> Option<OsString>) {
+    for (carrier, xdg) in PANE_XDG_VARS {
+        match server_env(carrier) {
+            Some(value) if value.is_empty() => cmd.env_remove(xdg),
+            Some(value) => cmd.env(xdg, value),
+            None => {}
+        }
+        cmd.env_remove(carrier);
     }
 }
 
@@ -263,6 +302,77 @@ pub(crate) fn integration_env_lock() -> IntegrationEnvLock {
 
 #[cfg(test)]
 mod tests {
+    use super::{apply_pane_xdg, prepend_pane_path};
+    use portable_pty::CommandBuilder;
+    use std::ffi::{OsStr, OsString};
+    use std::path::Path;
+
+    #[test]
+    fn the_server_dir_comes_first_on_the_pane_path_once() {
+        let exe = Path::new(if cfg!(windows) {
+            r"C:\x\herdr\keitora-herdr.exe"
+        } else {
+            "/x/herdr/keitora-herdr"
+        });
+        let dir = exe.parent().unwrap();
+        let other = Path::new(if cfg!(windows) { r"C:\bin" } else { "/bin" });
+        let mut cmd = CommandBuilder::new("shell");
+        cmd.env("PATH", std::env::join_paths([other, dir, other]).unwrap());
+        prepend_pane_path(&mut cmd, exe);
+        let path: Vec<_> = std::env::split_paths(cmd.get_env("PATH").unwrap()).collect();
+        assert_eq!(path, [dir, other, other]);
+    }
+
+    #[test]
+    fn the_server_dir_is_the_whole_path_when_there_was_none() {
+        let exe = Path::new(if cfg!(windows) {
+            r"C:\x\keitora-herdr.exe"
+        } else {
+            "/x/keitora-herdr"
+        });
+        let mut cmd = CommandBuilder::new("shell");
+        cmd.env_remove("PATH");
+        prepend_pane_path(&mut cmd, exe);
+        let path: Vec<_> = std::env::split_paths(cmd.get_env("PATH").unwrap()).collect();
+        assert_eq!(path, [exe.parent().unwrap()]);
+    }
+
+    #[test]
+    fn panes_get_the_user_s_xdg_from_the_carriers() {
+        let mut cmd = CommandBuilder::new("shell");
+        cmd.env("XDG_CONFIG_HOME", "/server/home/config");
+        cmd.env("XDG_STATE_HOME", "/server/home/state");
+        cmd.env("KEITORA_PANE_XDG_CONFIG_HOME", "leaked");
+        let server_env = |key: &str| match key {
+            "KEITORA_PANE_XDG_CONFIG_HOME" => Some(OsString::from("/home/me/.config")),
+            "KEITORA_PANE_XDG_STATE_HOME" => Some(OsString::new()),
+            _ => None,
+        };
+        apply_pane_xdg(&mut cmd, server_env);
+        assert_eq!(
+            cmd.get_env("XDG_CONFIG_HOME"),
+            Some(OsStr::new("/home/me/.config"))
+        );
+        assert_eq!(
+            cmd.get_env("XDG_STATE_HOME"),
+            None,
+            "unset for the user, so removed"
+        );
+        assert_eq!(cmd.get_env("KEITORA_PANE_XDG_CONFIG_HOME"), None);
+    }
+
+    #[test]
+    fn without_carriers_the_pane_keeps_its_xdg() {
+        let mut cmd = CommandBuilder::new("shell");
+        cmd.env("XDG_CONFIG_HOME", "/home/me/.config");
+        cmd.env_remove("XDG_STATE_HOME");
+        apply_pane_xdg(&mut cmd, |_| None);
+        assert_eq!(
+            cmd.get_env("XDG_CONFIG_HOME"),
+            Some(OsStr::new("/home/me/.config"))
+        );
+        assert_eq!(cmd.get_env("XDG_STATE_HOME"), None);
+    }
     use super::*;
 
     #[test]

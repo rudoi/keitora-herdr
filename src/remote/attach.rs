@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): herdr.dev release-manifest fetches are disabled.
 //! Remote thin-client launcher over SSH command stdio.
 
 use super::{args::*, process::wait_with_output_timeout, restart_policy::*, shell_quote};
@@ -30,8 +31,9 @@ const NONINTERACTIVE_SSH_STDERR_LIMIT: usize = 16 * 1024;
 const BRIDGE_FAILURE_REPORT_TIMEOUT: Duration = Duration::from_secs(1);
 const REMOTE_SERVER_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CURRENT_PROTOCOL: u32 = crate::protocol::PROTOCOL_VERSION;
-const STABLE_UPDATE_MANIFEST_URL: &str = "https://herdr.dev/latest.json";
-const PREVIEW_UPDATE_MANIFEST_URL: &str = "https://herdr.dev/preview.json";
+// keitora-herdr never fetches herdr.dev release manifests: an empty URL makes the fetch refuse.
+const STABLE_UPDATE_MANIFEST_URL: &str = "";
+const PREVIEW_UPDATE_MANIFEST_URL: &str = "";
 const REMOTE_BINARY_ENV_VAR: &str = "HERDR_REMOTE_BINARY";
 const REMOTE_OUTPUT_READY_MARKER: &str = "herdr-remote-output-ready:1";
 const WINDOWS_REMOTE_PATH_MARKER: &str = "herdr-remote-path:1:";
@@ -2473,6 +2475,11 @@ fn download_release_asset(platform: &RemotePlatform) -> io::Result<InstallSource
 }
 
 fn fetch_remote_manifest(url: &str) -> io::Result<Vec<u8>> {
+    if url.is_empty() {
+        return Err(io::Error::other(format!(
+            "keitora-herdr does not fetch release manifests; set {REMOTE_BINARY_ENV_VAR} or install keitora-herdr on the remote manually"
+        )));
+    }
     let output = crate::noninteractive_process::curl_command()
         .args([
             "-sfL",
