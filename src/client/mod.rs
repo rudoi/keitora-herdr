@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): opt-in perf trace hook on the keystroke-to-frame path.
 //! Thin client mode — connects to the server's client socket.
 //!
 //! The client:

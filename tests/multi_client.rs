@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): tests launch the renamed keitora-herdr binary and expect its usage text.
 //! Gate B integration tests for the ClientShell protocol.
 
 #![cfg(unix)]

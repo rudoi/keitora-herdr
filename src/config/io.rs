@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): config and state directories are named keitora-herdr.
 use std::path::{Path, PathBuf};
 
 use tracing::warn;

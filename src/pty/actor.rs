@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): attach input is marked interactive for the perf trace.
 #[cfg(unix)]
 mod unix;
 

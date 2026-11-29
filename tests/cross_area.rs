@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): tests launch the renamed keitora-herdr binary and expect its usage text.
 //! Cross-area integration tests for end-to-end persistence flows.
 
 #![cfg(unix)]

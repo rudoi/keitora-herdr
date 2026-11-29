@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): tests launch the renamed keitora-herdr binary and expect its usage text.
 //! Integration tests for auto-detect launch behavior.
 
 #![cfg(all(unix, not(target_os = "macos")))]

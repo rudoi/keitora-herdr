@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream clients never receive rendered frames.
 //! Virtual rendering helpers for headless client frame streaming.
 
 use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};

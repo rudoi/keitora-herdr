@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): opt-in perf flags and Windows timer resolution switch.
 //! Opt-in latency experiment switches and a raw-timestamp event trace.
 //!
 //! Modified from herdr v0.9.5 (Apache-2.0) for a local input-latency

@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): gated forced render on attach input and perf trace points.
 use super::*;
 
 impl HeadlessServer {

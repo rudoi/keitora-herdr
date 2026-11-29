@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): opt-in perf flag setup at server start.
 use super::*;
 
 /// Run the headless server. This is the entry point called from main.rs.

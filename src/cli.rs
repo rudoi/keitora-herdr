@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): command and usage text names keitora-herdr.
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;

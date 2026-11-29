@@ -1,3 +1,5 @@
+Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): this is a modified copy of herdr, built and distributed as keitora-herdr. It is not endorsed by or affiliated with the herdr authors.
+
 # herdr
 
 

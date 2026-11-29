@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): command and usage text names keitora-herdr.
 use std::collections::HashMap;
 use std::fmt;
 use std::io::{self, IsTerminal, Read, Write};

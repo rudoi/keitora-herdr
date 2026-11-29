@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): self-update and the update check are disabled; manifest URLs cannot resolve.
 //! Self-update mechanism.
 //!
 //! Checks the hosted herdr.dev update manifest for newer versions.
@@ -2108,7 +2109,7 @@ fn homebrew_cellar_keg_root(path: &Path) -> Option<PathBuf> {
 // ---------------------------------------------------------------------------
 
 /// Manual self-update command (`keitora-herdr update`).
-#[allow(unreachable_code)]
+#[allow(unreachable_code, unused_variables)]
 pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
     return Err(SELF_UPDATE_DISABLED_MESSAGE.into());
     let channel = UpdateChannel::configured();
@@ -2349,7 +2350,7 @@ fn print_outdated_integration_notice_with_updated_binary(updated_exe: &Path) {
 
 /// Background update check: only surface availability and release notes.
 /// Runs in a background thread at startup.
-#[allow(unreachable_code)]
+#[allow(unreachable_code, unused_variables)]
 pub fn auto_update(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) {
     // keitora-herdr never checks for or applies updates; Keitora ships its own bundled build.
     return;
