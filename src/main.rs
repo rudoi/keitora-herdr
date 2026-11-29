@@ -122,7 +122,7 @@ const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # kitty_graphics = true
 
 [update]
-# Update channel used by background version checks and `herdr update`.
+# Update channel used by background version checks and `keitora-herdr update`.
 # Stable builds default to "stable". Windows preview builds default to "preview"
 # so existing preview installs stay there until explicitly switched.
 # channel = "stable"
@@ -587,7 +587,7 @@ fn main() -> io::Result<()> {
             }
             Err(err) => {
                 eprintln!("{err}");
-                eprintln!("usage: herdr update [--handoff]");
+                eprintln!("usage: keitora-keitora-herdr update [--handoff]");
                 std::process::exit(2);
             }
         };
@@ -606,101 +606,101 @@ fn main() -> io::Result<()> {
 
     if args.iter().any(|a| a == "--help" || a == "-h") {
         platform::begin_cli_output();
-        println!("herdr — terminal workspace manager for AI coding agents");
+        println!("keitora-herdr — terminal workspace manager for AI coding agents");
         println!();
-        println!("Usage: herdr [options]");
-        println!("       herdr --session <name> [options]");
-        println!("       herdr --machine <label-or-id> <command>");
-        println!("       herdr --remote <ssh-target> [--session <name>]");
-        println!("       herdr session attach <name>");
-        println!("       herdr completion zsh");
-        println!("       herdr update [--handoff]");
-        println!("       herdr channel set <stable|preview>");
-        println!("       herdr machine <subcommand> ...");
-        println!("       herdr server stop");
-        println!("       herdr server reload-config");
-        println!("       herdr api <subcommand> ...");
-        println!("       herdr completion <shell>");
-        println!("       herdr config <subcommand> ...");
-        println!("       herdr channel <subcommand> ...");
-        println!("       herdr workspace <subcommand> ...");
-        println!("       herdr worktree <subcommand> ...");
-        println!("       herdr tab <subcommand> ...");
-        println!("       herdr notification <subcommand> ...");
-        println!("       herdr agent <subcommand> ...");
-        println!("       herdr pane <subcommand> ...");
-        println!("       herdr session <subcommand> ...");
-        println!("       herdr integration <subcommand> ...");
+        println!("Usage: keitora-herdr [options]");
+        println!("       keitora-herdr --session <name> [options]");
+        println!("       keitora-herdr --machine <label-or-id> <command>");
+        println!("       keitora-herdr --remote <ssh-target> [--session <name>]");
+        println!("       keitora-herdr session attach <name>");
+        println!("       keitora-herdr completion zsh");
+        println!("       keitora-herdr update [--handoff]");
+        println!("       keitora-herdr channel set <stable|preview>");
+        println!("       keitora-herdr machine <subcommand> ...");
+        println!("       keitora-herdr server stop");
+        println!("       keitora-herdr server reload-config");
+        println!("       keitora-herdr api <subcommand> ...");
+        println!("       keitora-herdr completion <shell>");
+        println!("       keitora-herdr config <subcommand> ...");
+        println!("       keitora-herdr channel <subcommand> ...");
+        println!("       keitora-herdr workspace <subcommand> ...");
+        println!("       keitora-herdr worktree <subcommand> ...");
+        println!("       keitora-herdr tab <subcommand> ...");
+        println!("       keitora-herdr notification <subcommand> ...");
+        println!("       keitora-herdr agent <subcommand> ...");
+        println!("       keitora-herdr pane <subcommand> ...");
+        println!("       keitora-herdr session <subcommand> ...");
+        println!("       keitora-herdr integration <subcommand> ...");
         println!();
         println!("Common commands:");
         for (command, description) in [
-            ("herdr", "Launch or attach to the persistent session"),
+            ("keitora-herdr", "Launch or attach to the persistent session"),
             (
-                "herdr status [server|client]",
+                "keitora-herdr status [server|client]",
                 "Show local client and running server status",
             ),
-            ("herdr update", "Download and install the latest version"),
-            ("herdr completion zsh", "Generate shell completions for zsh"),
+            ("keitora-herdr update", "Download and install the latest version"),
+            ("keitora-herdr completion zsh", "Generate shell completions for zsh"),
             (
-                "herdr server stop",
+                "keitora-herdr server stop",
                 "Stop the running server via the API socket",
             ),
             (
-                "herdr channel set <stable|preview>",
+                "keitora-herdr channel set <stable|preview>",
                 "Choose the stable or preview update channel",
             ),
             (
-                "herdr server reload-config",
+                "keitora-herdr server reload-config",
                 "Reload config.toml in the running server",
             ),
             (
-                "herdr config reset-keys",
+                "keitora-herdr config reset-keys",
                 "Back up config.toml and remove custom keybindings",
             ),
             (
-                "herdr channel <subcommand>",
+                "keitora-herdr channel <subcommand>",
                 "Manage the stable or preview update channel",
             ),
-            ("herdr machine <subcommand>", "Manage saved SSH machines"),
+            ("keitora-herdr machine <subcommand>", "Manage saved SSH machines"),
             (
-                "herdr api <subcommand>",
+                "keitora-herdr api <subcommand>",
                 "Inspect socket API metadata and live runtime state",
             ),
             (
-                "herdr workspace <subcommand>",
+                "keitora-herdr workspace <subcommand>",
                 "Workspace helpers over the socket API",
             ),
             (
-                "herdr worktree <subcommand>",
+                "keitora-herdr worktree <subcommand>",
                 "Git worktree helpers over the socket API",
             ),
-            ("herdr tab <subcommand>", "Tab helpers over the socket API"),
+            ("keitora-herdr tab <subcommand>", "Tab helpers over the socket API"),
             (
-                "herdr notification <subcommand>",
+                "keitora-herdr notification <subcommand>",
                 "Notification helpers over the socket API",
             ),
             (
-                "herdr agent <subcommand>",
+                "keitora-herdr agent <subcommand>",
                 "Agent/terminal helpers over the socket API",
             ),
             (
-                "herdr pane <subcommand>",
+                "keitora-herdr pane <subcommand>",
                 "Pane control helpers over the socket API",
             ),
             (
-                "herdr session <subcommand>",
+                "keitora-herdr session <subcommand>",
                 "Manage named persistent sessions",
             ),
             (
-                "herdr integration <subcommand>",
+                "keitora-herdr integration <subcommand>",
                 "Manage built-in agent integrations",
             ),
         ] {
-            println!("  {command:<32} {description}");
+            println!("  {command:<48} {description}");
         }
         println!();
         println!("Advanced commands:");
-        println!("  {:<32} Run as headless server", "herdr server");
+        println!("  {:<48} Run as headless server", "keitora-herdr server");
         println!();
         println!("Options:");
         println!("  --session <name>    Use or create a named persistent session");

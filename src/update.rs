@@ -1,7 +1,7 @@
 //! Self-update mechanism.
 //!
 //! Checks the hosted herdr.dev update manifest for newer versions.
-//! Manual `herdr update` downloads and installs the binary.
+//! Manual `keitora-herdr update` downloads and installs the binary.
 //! Background checks only surface availability and release notes.
 //! Uses `curl` as a subprocess for HTTP — no additional Rust HTTP dependencies.
 //! JSON parsing uses serde_json (already in deps for persistence).
@@ -22,10 +22,12 @@ use std::time::{Duration, Instant};
 use interprocess::local_socket::traits::Stream as _;
 use serde::{Deserialize, Deserializer};
 
-const STABLE_UPDATE_MANIFEST_URL: &str = "https://herdr.dev/latest.json";
-const PREVIEW_UPDATE_MANIFEST_URL: &str = "https://herdr.dev/preview.json";
+const STABLE_UPDATE_MANIFEST_URL: &str = "https://example.invalid/keitora-herdr/latest.json";
+const PREVIEW_UPDATE_MANIFEST_URL: &str = "https://example.invalid/keitora-herdr/preview.json";
 const HOMEBREW_FORMULA_API_URL: &str = "https://formulae.brew.sh/api/formula/herdr.json";
-const HERDR_UPDATE_COMMAND: &str = "herdr update";
+const SELF_UPDATE_DISABLED_MESSAGE: &str =
+    "self-update is disabled in keitora-herdr; Keitora updates its bundled herdr";
+const HERDR_UPDATE_COMMAND: &str = "keitora-herdr update";
 const HOMEBREW_UPDATE_COMMAND: &str = "brew update && brew upgrade herdr";
 const MISE_UPDATE_COMMAND: &str = "mise upgrade herdr";
 const NIX_UPDATE_COMMAND: &str = "update through Nix";
@@ -961,7 +963,7 @@ fn plan_running_server_updates(
         )
         .map_err(|err| {
             format!(
-                "failed to read status for herdr target {} at {}: {err}. stop it with `{}` and run `herdr update` again",
+                "failed to read status for herdr target {} at {}: {err}. stop it with `{}` and run `keitora-herdr update` again",
                 target.label,
                 target.socket_path.display(),
                 target.stop_command
@@ -970,7 +972,7 @@ fn plan_running_server_updates(
             Some(server) => server,
             None if target.must_be_running => {
                 return Err(format!(
-                        "herdr target {} looked running, but its status API did not respond at {}. stop it with `{}` and run `herdr update` again",
+                        "herdr target {} looked running, but its status API did not respond at {}. stop it with `{}` and run `keitora-herdr update` again",
                     target.label,
                     target.socket_path.display(),
                     target.stop_command
@@ -978,7 +980,7 @@ fn plan_running_server_updates(
             }
             None if client_protocol_server_is_running_at(&target.client_socket_path) => {
                 return Err(format!(
-                    "herdr target {} has a client socket, but its status API did not respond at {}. stop it with `{}` and run `herdr update` again",
+                    "herdr target {} has a client socket, but its status API did not respond at {}. stop it with `{}` and run `keitora-herdr update` again",
                     target.label,
                     target.socket_path.display(),
                     target.stop_command
@@ -996,7 +998,7 @@ fn plan_running_server_updates(
 
     if plans.is_empty() && target_client_protocol_server_is_running()? {
         return Err(format!(
-            "a herdr server is listening, but its status API is unavailable; try `{}`, or stop the old server process manually, then run `herdr update` again",
+            "a herdr server is listening, but its status API is unavailable; try `{}`, or stop the old server process manually, then run `keitora-herdr update` again",
             crate::session::local_stop_command()
         ));
     }
@@ -1114,7 +1116,7 @@ pub(crate) fn parse_self_update_args(args: &[String]) -> Result<SelfUpdateOption
         match arg.as_str() {
             "--handoff" => options.live_handoff = true,
             "--help" | "-h" => {
-                return Err("usage: herdr update [--handoff]".to_string());
+                return Err("usage: keitora-keitora-herdr update [--handoff]".to_string());
             }
             _ => return Err(format!("unknown update option: {arg}")),
         }
@@ -1129,7 +1131,7 @@ fn prompt_to_stop_old_servers_before_update(
 ) -> Result<bool, String> {
     if !io::stdin().is_terminal() {
         return Err(
-            "one or more Herdr sessions must stop for this update. Stop running Herdr sessions when ready, then run `herdr update` again from an interactive terminal."
+            "one or more Herdr sessions must stop for this update. Stop running Herdr sessions when ready, then run `keitora-herdr update` again from an interactive terminal."
                 .to_string(),
         );
     }
@@ -1896,7 +1898,7 @@ pub(crate) fn update_install_command() -> &'static str {
 pub(crate) fn update_install_instruction(install_command: &str) -> String {
     match install_command {
         HERDR_UPDATE_COMMAND => {
-            "detach, run `herdr update`, then run Herdr again to reconnect".to_string()
+            "detach, run `keitora-herdr update`, then run Herdr again to reconnect".to_string()
         }
         HOMEBREW_UPDATE_COMMAND => {
             "detach, run `brew update && brew upgrade herdr`, then run Herdr again to reconnect"
@@ -2105,8 +2107,10 @@ fn homebrew_cellar_keg_root(path: &Path) -> Option<PathBuf> {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Manual self-update command (`herdr update`).
+/// Manual self-update command (`keitora-herdr update`).
+#[allow(unreachable_code)]
 pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
+    return Err(SELF_UPDATE_DISABLED_MESSAGE.into());
     let channel = UpdateChannel::configured();
 
     if is_homebrew_managed_install() {
@@ -2143,7 +2147,7 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
     }
 
     if running_inside_herdr() {
-        return Err("run `herdr update` outside herdr after detaching from the session".into());
+        return Err("run `keitora-herdr update` outside herdr after detaching from the session".into());
     }
 
     eprintln!("checking {} channel for updates...", channel.as_str());
@@ -2204,7 +2208,7 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
             && !prompt_to_complete_plain_update(&server_update_decisions, &release)?
         {
             eprintln!("Herdr was not updated.");
-            eprintln!("Stop running Herdr sessions when ready, then run `herdr update` again.");
+            eprintln!("Stop running Herdr sessions when ready, then run `keitora-herdr update` again.");
             return Ok(current);
         }
         install_downloaded_update(downloaded_update)?;
@@ -2261,7 +2265,7 @@ fn saved_machine_update_notice_lines(
     ];
     lines.extend(labels.into_iter().map(|label| format!("  {label}")));
     lines.push(
-        "run `herdr update` on each one. it will tell you what to restart there.".to_string(),
+        "run `keitora-herdr update` on each one. it will tell you what to restart there.".to_string(),
     );
     lines
 }
@@ -2345,7 +2349,10 @@ fn print_outdated_integration_notice_with_updated_binary(updated_exe: &Path) {
 
 /// Background update check: only surface availability and release notes.
 /// Runs in a background thread at startup.
+#[allow(unreachable_code)]
 pub fn auto_update(events: tokio::sync::mpsc::Sender<crate::events::AppEvent>) {
+    // keitora-herdr never checks for or applies updates; Keitora ships its own bundled build.
+    return;
     crate::logging::update_check_started();
     if let Ok(version) = env::var(FAKE_UPDATE_VERSION_ENV) {
         let version = version.trim();
@@ -2538,7 +2545,7 @@ mod tests {
                 "your SSH machines run their own herdr and may be older:",
                 "  rohan",
                 "  workbox",
-                "run `herdr update` on each one. it will tell you what to restart there.",
+                "run `keitora-herdr update` on each one. it will tell you what to restart there.",
             ]
         );
     }
@@ -2956,7 +2963,7 @@ mod tests {
     fn update_install_instruction_distinguishes_install_from_restart() {
         assert_eq!(
             update_install_instruction(HERDR_UPDATE_COMMAND),
-            "detach, run `herdr update`, then run Herdr again to reconnect"
+            "detach, run `keitora-herdr update`, then run Herdr again to reconnect"
         );
         assert_eq!(
             update_install_instruction(HOMEBREW_UPDATE_COMMAND),
@@ -2996,6 +3003,34 @@ mod tests {
         assert!(running_inside_herdr_env(Some(crate::HERDR_ENV_VALUE)));
         assert!(!running_inside_herdr_env(None));
         assert!(!running_inside_herdr_env(Some("0")));
+    }
+
+    #[test]
+    fn self_update_is_disabled_in_the_fork() {
+        let err = self_update(SelfUpdateOptions::default()).unwrap_err();
+        assert!(
+            err.starts_with("self-update is disabled"),
+            "main.rs prints this prefix plainly, so it must stay: {err}"
+        );
+        assert!(err.contains("keitora-herdr"));
+    }
+
+    #[test]
+    fn auto_update_does_no_work_and_sends_nothing() {
+        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        // The fake-version path is the only update path that needs no network; if
+        // auto_update ran at all it would publish an UpdateReady event.
+        std::env::set_var(FAKE_UPDATE_VERSION_ENV, "9.9.9");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        auto_update(tx);
+        std::env::remove_var(FAKE_UPDATE_VERSION_ENV);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn update_manifest_urls_cannot_resolve() {
+        assert!(STABLE_UPDATE_MANIFEST_URL.contains("example.invalid"));
+        assert!(PREVIEW_UPDATE_MANIFEST_URL.contains("example.invalid"));
     }
 
     #[test]

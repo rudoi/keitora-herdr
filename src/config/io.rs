@@ -21,9 +21,9 @@ const KNOWN_TOP_LEVEL_CONFIG_KEYS: &[&str] = &[
 
 pub fn app_dir_name() -> &'static str {
     if cfg!(debug_assertions) {
-        "herdr-dev"
+        "keitora-herdr-dev"
     } else {
-        "herdr"
+        "keitora-herdr"
     }
 }
 
@@ -750,6 +750,15 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_dir_name_isolates_the_fork_from_a_stock_install() {
+        if cfg!(debug_assertions) {
+            assert_eq!(app_dir_name(), "keitora-herdr-dev");
+        } else {
+            assert_eq!(app_dir_name(), "keitora-herdr");
+        }
+    }
 
     #[test]
     fn upsert_top_level_bool_replaces_existing_value() {

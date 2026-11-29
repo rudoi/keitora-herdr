@@ -25,7 +25,7 @@ def _send_session(session_id: str, start_source: str) -> None:
     if pane_id is None:
         return
     command = [
-        os.environ.get("HERDR_BIN_PATH") or "herdr",
+        os.environ.get("HERDR_BIN_PATH") or "keitora-herdr",
         "pane",
         "report-agent-session",
         pane_id,
