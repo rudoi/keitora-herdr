@@ -110,17 +110,24 @@ const PANE_ENV_PROCESS: &str = "process";
 /// terminal env, then the launch env. Every pane spawn goes through here, so the source
 /// reset always runs before anything is added or removed.
 fn prepare_pane_command(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
-    apply_pane_env_source(cmd);
-    apply_pane_terminal_env(cmd);
-    apply_pane_launch_env(cmd, launch_env);
-}
-
-fn apply_pane_env_source(cmd: &mut CommandBuilder) {
-    apply_pane_env_source_with(
+    prepare_pane_command_with(
         cmd,
+        launch_env,
         std::env::var_os(PANE_ENV_CARRIER).as_deref(),
         std::env::vars_os(),
     );
+}
+
+/// [`prepare_pane_command`] with the carrier and the process env given.
+fn prepare_pane_command_with(
+    cmd: &mut CommandBuilder,
+    launch_env: &PaneLaunchEnv,
+    carrier: Option<&std::ffi::OsStr>,
+    process_env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) {
+    apply_pane_env_source_with(cmd, carrier, process_env);
+    apply_pane_terminal_env(cmd);
+    apply_pane_launch_env(cmd, launch_env);
 }
 
 /// In process mode, replaces the builder's base env (the process env and, on Windows, the
@@ -159,6 +166,22 @@ fn apply_pane_env_source_with(
     cmd.env_remove(PANE_ENV_CARRIER);
     for (key, value) in explicit {
         cmd.env(key, value);
+    }
+    // Windows adds nothing at spawn: a server env without these breaks most programs in
+    // its panes, so say so once rather than leave it to odd failures there.
+    if cfg!(windows) {
+        let missing: Vec<&str> = ["SystemRoot", "ComSpec"]
+            .into_iter()
+            .filter(|key| cmd.get_env(key).is_none())
+            .collect();
+        if !missing.is_empty() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                warn!(
+                    "panes built from the server env lack {missing:?}; programs in them may fail"
+                );
+            });
+        }
     }
 }
 
@@ -7075,11 +7098,10 @@ mod tests {
             ("KEITORA_PANE_ENV", "process"),
         ]);
         let mut cmd = CommandBuilder::new("shell");
+        // OS is in the base env (the registry defines it on Windows); the key set below
+        // shows nothing of that base is left.
         #[cfg(windows)]
-        assert!(
-            cmd.get_env("OS").is_some(),
-            "the machine registry env defines OS, so the base env has it"
-        );
+        assert!(cmd.get_env("OS").is_some(), "the base env has OS");
         apply_pane_env_source_with(&mut cmd, Some(OsStr::new("process")), injected.clone());
         apply_pane_terminal_env(&mut cmd);
 
@@ -7096,5 +7118,31 @@ mod tests {
         assert_eq!(cmd.get_env("OS"), None);
         assert_eq!(cmd.get_env("PATH"), Some(OsStr::new("C:\\sandbox\\bin")));
         assert_eq!(cmd.get_env("TERM"), Some(OsStr::new(PANE_TERM)));
+    }
+
+    /// The whole pane env chain runs the source reset first: what the launch env removes
+    /// stays removed even when the server's own env has it.
+    #[test]
+    fn a_pane_command_under_the_carrier_still_drops_what_launch_env_removes() {
+        let mut cmd = CommandBuilder::new("shell");
+        prepare_pane_command_with(
+            &mut cmd,
+            &PaneLaunchEnv::default(),
+            Some(OsStr::new("process")),
+            process_env(&[
+                ("CLAUDECODE", "1"),
+                ("ITERM_SESSION_ID", "outer"),
+                ("KEITORA_PANE_ENV", "process"),
+                ("ONLY_PROCESS", "1"),
+            ]),
+        );
+        assert_eq!(cmd.get_env("CLAUDECODE"), None);
+        assert_eq!(cmd.get_env("ITERM_SESSION_ID"), None);
+        assert_eq!(cmd.get_env("KEITORA_PANE_ENV"), None);
+        assert_eq!(cmd.get_env("ONLY_PROCESS"), Some(OsStr::new("1")));
+        assert_eq!(
+            cmd.get_env(crate::HERDR_ENV_VAR),
+            Some(OsStr::new(crate::HERDR_ENV_VALUE))
+        );
     }
 }

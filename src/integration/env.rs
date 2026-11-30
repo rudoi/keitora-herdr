@@ -44,8 +44,8 @@ pub(crate) fn apply_pane_base_env(cmd: &mut CommandBuilder) {
 }
 
 /// Put the server's own directory first on the pane's `PATH`, so hooks and agents find this
-/// build before any other on the machine. Windows rebuilds a pane's `PATH` from the registry,
-/// so the server's own `PATH` alone would not reach it.
+/// build before any other on the machine. In the stock pane env Windows rebuilds a pane's
+/// `PATH` from the registry, so the server's own `PATH` alone would not reach it.
 fn prepend_pane_path(cmd: &mut CommandBuilder, executable: &Path) {
     let Some(dir) = executable.parent() else {
         return;
