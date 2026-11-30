@@ -1,4 +1,4 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): the Windows plugin pane path test runs a copy of its own test binary instead of copies of cmd.exe and where.exe.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): the Windows plugin pane path test runs a copy of its own test binary instead of copies of cmd.exe and where.exe, and its cmd panes name their script by path.
 mod context;
 mod env;
 mod manifest;
@@ -1743,6 +1743,8 @@ platforms = ["linux", "macos"]
         let probe_args =
             format!(r#""--ignored", "--exact", "{PROBE_TEST}", "--test-threads=1", "-q""#);
         let script = "@echo off\r\n(echo %1&cd)>capture-%1.tmp\r\nmove /y capture-%1.tmp capture-%1.txt >nul\r\n";
+        // The panes name the script by path: shells that set
+        // NoDefaultCurrentDirectoryInExePath keep cmd from finding a bare name in its cwd.
         std::fs::write(root.join("slot.cmd"), script).unwrap();
         std::fs::write(child_cwd.join("slot.cmd"), script).unwrap();
         write_manifest_content(
@@ -1768,7 +1770,7 @@ command = ["{probe}", {probe_args}]
 [[panes]]
 id = "path"
 title = "Path"
-command = ["cmd.exe", "/d", "/c", "slot.cmd", "path"]
+command = ["cmd.exe", "/d", "/c", '.\slot.cmd', "path"]
 
 [[panes]]
 id = "absolute"
@@ -1783,7 +1785,7 @@ command = ['./{long}', {probe_args}]
 [[panes]]
 id = "default"
 title = "Default cwd"
-command = ["cmd.exe", "/d", "/c", "slot.cmd", "default"]
+command = ["cmd.exe", "/d", "/c", '.\slot.cmd', "default"]
 "#,
                 probe = PROBE_EXE,
                 probe_args = probe_args,
