@@ -2148,7 +2148,9 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
     }
 
     if running_inside_herdr() {
-        return Err("run `keitora-herdr update` outside herdr after detaching from the session".into());
+        return Err(
+            "run `keitora-herdr update` outside herdr after detaching from the session".into(),
+        );
     }
 
     eprintln!("checking {} channel for updates...", channel.as_str());
@@ -2209,7 +2211,9 @@ pub fn self_update(options: SelfUpdateOptions) -> Result<Version, String> {
             && !prompt_to_complete_plain_update(&server_update_decisions, &release)?
         {
             eprintln!("Herdr was not updated.");
-            eprintln!("Stop running Herdr sessions when ready, then run `keitora-herdr update` again.");
+            eprintln!(
+                "Stop running Herdr sessions when ready, then run `keitora-herdr update` again."
+            );
             return Ok(current);
         }
         install_downloaded_update(downloaded_update)?;
@@ -2266,7 +2270,8 @@ fn saved_machine_update_notice_lines(
     ];
     lines.extend(labels.into_iter().map(|label| format!("  {label}")));
     lines.push(
-        "run `keitora-herdr update` on each one. it will tell you what to restart there.".to_string(),
+        "run `keitora-herdr update` on each one. it will tell you what to restart there."
+            .to_string(),
     );
     lines
 }

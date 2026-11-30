@@ -62,7 +62,9 @@ fn worktree_list(args: &[String]) -> std::io::Result<i32> {
         }
     }
     if workspace_id.is_some() && cwd.is_some() {
-        eprintln!("usage: keitora-herdr worktree list [--workspace ID | --cwd PATH] [--trust-repository]");
+        eprintln!(
+            "usage: keitora-herdr worktree list [--workspace ID | --cwd PATH] [--trust-repository]"
+        );
         return Ok(2);
     }
 
@@ -300,7 +302,9 @@ fn worktree_remove(args: &[String]) -> std::io::Result<i32> {
     }
 
     let Some(workspace_id) = workspace_id else {
-        eprintln!("usage: keitora-herdr worktree remove --workspace ID [--force] [--trust-repository]");
+        eprintln!(
+            "usage: keitora-herdr worktree remove --workspace ID [--force] [--trust-repository]"
+        );
         return Ok(2);
     };
 

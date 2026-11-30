@@ -294,7 +294,8 @@ fn parse_pane_neighbor_args(args: &[String]) -> Result<PaneNeighborParams, Strin
 
 fn parse_pane_focus_args(args: &[String]) -> Result<PaneFocusDirectionParams, String> {
     let params = parse_pane_neighbor_args(args).map_err(|_| {
-        "usage: keitora-herdr pane focus --direction left|right|up|down [--pane ID|--current]".to_string()
+        "usage: keitora-herdr pane focus --direction left|right|up|down [--pane ID|--current]"
+            .to_string()
     })?;
     Ok(PaneFocusDirectionParams {
         pane_id: params.pane_id,
@@ -1416,7 +1417,9 @@ fn pane_report_agent_session(args: &[String]) -> std::io::Result<i32> {
 
 fn pane_release_agent(args: &[String]) -> std::io::Result<i32> {
     let Some(raw_pane_id) = args.first() else {
-        eprintln!("usage: keitora-herdr pane release-agent <pane_id> --source ID --agent LABEL [--seq N]");
+        eprintln!(
+            "usage: keitora-herdr pane release-agent <pane_id> --source ID --agent LABEL [--seq N]"
+        );
         return Ok(2);
     };
 

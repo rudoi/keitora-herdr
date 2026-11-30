@@ -635,13 +635,22 @@ fn main() -> io::Result<()> {
         println!();
         println!("Common commands:");
         for (command, description) in [
-            ("keitora-herdr", "Launch or attach to the persistent session"),
+            (
+                "keitora-herdr",
+                "Launch or attach to the persistent session",
+            ),
             (
                 "keitora-herdr status [server|client]",
                 "Show local client and running server status",
             ),
-            ("keitora-herdr update", "Download and install the latest version"),
-            ("keitora-herdr completion zsh", "Generate shell completions for zsh"),
+            (
+                "keitora-herdr update",
+                "Download and install the latest version",
+            ),
+            (
+                "keitora-herdr completion zsh",
+                "Generate shell completions for zsh",
+            ),
             (
                 "keitora-herdr server stop",
                 "Stop the running server via the API socket",
@@ -662,7 +671,10 @@ fn main() -> io::Result<()> {
                 "keitora-herdr channel <subcommand>",
                 "Manage the stable or preview update channel",
             ),
-            ("keitora-herdr machine <subcommand>", "Manage saved SSH machines"),
+            (
+                "keitora-herdr machine <subcommand>",
+                "Manage saved SSH machines",
+            ),
             (
                 "keitora-herdr api <subcommand>",
                 "Inspect socket API metadata and live runtime state",
@@ -675,7 +687,10 @@ fn main() -> io::Result<()> {
                 "keitora-herdr worktree <subcommand>",
                 "Git worktree helpers over the socket API",
             ),
-            ("keitora-herdr tab <subcommand>", "Tab helpers over the socket API"),
+            (
+                "keitora-herdr tab <subcommand>",
+                "Tab helpers over the socket API",
+            ),
             (
                 "keitora-herdr notification <subcommand>",
                 "Notification helpers over the socket API",
