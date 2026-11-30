@@ -1169,7 +1169,20 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("herdr-{name}-{}-{nanos}", std::process::id()))
+        unique_test_path_at(name, nanos)
+    }
+
+    /// A process-wide counter keeps paths made on one clock tick apart: Windows
+    /// clocks move in 100 ns steps, and a second pipe with a taken name fails to bind.
+    fn unique_test_path_at(name: &str, nanos: u128) -> PathBuf {
+        static NEXT_PATH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT_PATH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("herdr-{name}-{}-{nanos}-{n}", std::process::id()))
+    }
+
+    #[test]
+    fn test_paths_made_on_one_clock_tick_differ() {
+        assert_ne!(unique_test_path_at("x", 7), unique_test_path_at("x", 7));
     }
 
     fn read_line(stream: &mut LocalStream) -> String {

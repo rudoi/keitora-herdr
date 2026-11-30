@@ -2011,7 +2011,16 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let filename = format!("h{}-{nanos}.sock", std::process::id());
+        unique_test_path_at(name, nanos)
+    }
+
+    /// A process-wide counter keeps paths made on one clock tick apart: Windows
+    /// clocks move in 100 ns steps, and a second pipe with a taken name fails to bind.
+    /// On Unix the name stays short for the socket path limit.
+    fn unique_test_path_at(name: &str, nanos: u128) -> std::path::PathBuf {
+        static NEXT_PATH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT_PATH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let filename = format!("h{}-{nanos}-{n}.sock", std::process::id());
         #[cfg(unix)]
         {
             let _ = name;
@@ -2021,6 +2030,11 @@ mod tests {
         {
             std::env::temp_dir().join(format!("herdr-{name}-{filename}"))
         }
+    }
+
+    #[test]
+    fn test_paths_made_on_one_clock_tick_differ() {
+        assert_ne!(unique_test_path_at("x", 7), unique_test_path_at("x", 7));
     }
 
     fn local_stream_pair(name: &str) -> (LocalStream, LocalStream, TestSocketPath) {
