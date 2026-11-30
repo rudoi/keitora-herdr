@@ -585,7 +585,10 @@ mod tests {
     fn unique_test_path(name: &str) -> std::path::PathBuf {
         static NEXT_PATH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT_PATH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        std::env::temp_dir().join(format!("herdr-{name}-{}-{n}", std::process::id()))
+        let path = std::env::temp_dir().join(format!("herdr-{name}-{}-{n}", std::process::id()));
+        // A crashed run under a reused process id may have left this socket behind.
+        let _ = std::fs::remove_file(&path);
+        path
     }
 
     #[cfg(unix)]

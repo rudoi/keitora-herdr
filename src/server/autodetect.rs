@@ -415,7 +415,7 @@ mod tests {
     use std::ffi::OsStr;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::UnixListener;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
     // The one lock every test that changes the process environment takes.
     fn env_lock() -> &'static Mutex<()> {

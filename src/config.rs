@@ -88,7 +88,11 @@ pub(crate) fn app_dir_name() -> &'static str {
 #[cfg(test)]
 pub(crate) fn test_config_env_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    let lock = LOCK.get_or_init(|| std::sync::Mutex::new(()));
+    // One failing test must not fail every test that shares the lock after it: the
+    // variables it changed are put back by `TestEnvVars` even when it panics.
+    lock.clear_poison();
+    lock
 }
 
 /// Test-only: the named environment variables as they were when it was made, put back
