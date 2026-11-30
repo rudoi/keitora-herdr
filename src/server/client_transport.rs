@@ -166,6 +166,12 @@ impl ClientWriter {
         Self::for_queue(ClientWriterQueue::with_stream_budget(stream_budget))
     }
 
+    /// Runs `hook` as each Snapshot is queued on this writer's stream lane.
+    #[cfg(test)]
+    pub(crate) fn test_on_snapshot(&self, hook: Box<dyn Fn() + Send>) {
+        *self.control.queue.on_snapshot.lock().unwrap() = Some(SnapshotHook(hook));
+    }
+
     /// Everything the writer thread would do next, in its order, without
     /// waiting: framed messages per lane and resync nudges.
     #[cfg(test)]
@@ -393,6 +399,20 @@ impl ClientRenderWriter {
 struct ClientWriterQueue {
     state: Mutex<ClientWriterQueueState>,
     ready: Condvar,
+    /// Runs as each Snapshot is queued, outside the queue lock: what a client's
+    /// reader thread may do the moment its Snapshot is on the way.
+    #[cfg(test)]
+    on_snapshot: Mutex<Option<SnapshotHook>>,
+}
+
+#[cfg(test)]
+struct SnapshotHook(Box<dyn Fn() + Send>);
+
+#[cfg(test)]
+impl std::fmt::Debug for SnapshotHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SnapshotHook")
+    }
 }
 
 #[derive(Debug, Default)]
@@ -435,6 +455,8 @@ impl ClientWriterQueue {
                 ..ClientWriterQueueState::default()
             }),
             ready: Condvar::new(),
+            #[cfg(test)]
+            on_snapshot: Mutex::new(None),
         })
     }
 
@@ -477,13 +499,23 @@ impl ClientWriterQueue {
 
     /// Queues a Snapshot or history chunk whatever the budget.
     fn push_stream_unbounded(&self, item: StreamLaneItem) -> Result<(), StreamPushError> {
-        let mut state = self.lock_state();
-        if !state.writer_alive {
-            return Err(StreamPushError::Disconnected);
+        #[cfg(test)]
+        let snapshot = matches!(item, StreamLaneItem::Snapshot(_));
+        {
+            let mut state = self.lock_state();
+            if !state.writer_alive {
+                return Err(StreamPushError::Disconnected);
+            }
+            state.stream_bytes += item.budget_bytes();
+            state.stream.push_back(item);
+            self.ready.notify_one();
         }
-        state.stream_bytes += item.budget_bytes();
-        state.stream.push_back(item);
-        self.ready.notify_one();
+        #[cfg(test)]
+        if snapshot {
+            if let Some(SnapshotHook(hook)) = &*self.on_snapshot.lock().unwrap() {
+                hook();
+            }
+        }
         Ok(())
     }
 

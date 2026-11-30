@@ -9022,6 +9022,45 @@ fn stream_input_does_not_scroll_reset_the_runtime() {
     });
 }
 
+// Input the client sends the moment its Snapshot is on the way reaches the
+// pane: its reader thread can take it before the main loop runs another line,
+// so the input path is open before the Snapshot is queued.
+#[test]
+fn stream_input_sent_as_the_snapshot_is_queued_reaches_the_pane() {
+    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
+        let mut input_rx = insert_stream_input_runtime(server, &terminal_id, b"");
+        let writer =
+            ClientWriter::test_queued(crate::server::client_transport::STREAM_LANE_MAX_BYTES);
+        let input = crate::server::client_transport::StreamInputSlot::default();
+        let delivered = std::sync::Arc::new(std::sync::Mutex::new(None));
+        {
+            let (input, delivered) = (input.clone(), delivered.clone());
+            writer.test_on_snapshot(Box::new(move || {
+                *delivered.lock().unwrap() = Some(input.send(b"x".to_vec()));
+            }));
+        }
+        server.handle_server_event(ServerEvent::ClientStreamConnected {
+            client_id: 7,
+            target: terminal_id_string.clone(),
+            takeover: false,
+            cols: 100,
+            rows: 30,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            history_rows: 500,
+            writer: writer.clone(),
+            input: input.clone(),
+        });
+        assert_eq!(
+            *delivered.lock().unwrap(),
+            Some(true),
+            "the input path was open when the Snapshot went out"
+        );
+        assert_eq!(input_rx.try_recv().unwrap(), Bytes::from("x"));
+        assert!(input_rx.try_recv().is_err());
+    });
+}
+
 // A controller that is taken over loses its input path before its stream
 // ends: whatever its reader thread still receives is dropped, while the new
 // controller types into the pane.
