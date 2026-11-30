@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): every test that clears the folder variables holds the environment lock.
 use super::command::*;
 use super::config_edit::*;
 use super::env::*;
@@ -4238,6 +4239,8 @@ fn install_letta_does_not_publish_hook_when_settings_are_invalid() {
 
 #[test]
 fn letta_staged_install_can_restore_the_prior_file() {
+    // unique_base() clears the folder variables, which only the lock's holder may do.
+    let _lock = integration_env_lock();
     let base = unique_base();
     fs::create_dir_all(&base).unwrap();
     let target = base.join("settings.json");

@@ -1,4 +1,4 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): config and state directories are named keitora-herdr.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): config and state directories are named keitora-herdr; empty variables count as unset, and test builds never resolve the real profile.
 use std::path::{Path, PathBuf};
 
 use tracing::warn;
@@ -28,41 +28,74 @@ pub fn app_dir_name() -> &'static str {
     }
 }
 
+/// A folder named by an environment variable, unless it is unset or empty: taken as is, an
+/// empty value would resolve relative to the working folder.
+fn non_empty_var(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
 pub fn config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(dir).join(app_dir_name());
+    if let Some(dir) = non_empty_var("XDG_CONFIG_HOME") {
+        return dir.join(app_dir_name());
     }
-    platform_config_dir()
+    #[cfg(test)]
+    {
+        test_profile().join("config").join(app_dir_name())
+    }
+    #[cfg(not(test))]
+    {
+        platform_config_dir()
+    }
 }
 
 pub fn state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_STATE_HOME") {
-        return PathBuf::from(dir).join(app_dir_name());
+    if let Some(dir) = non_empty_var("XDG_STATE_HOME") {
+        return dir.join(app_dir_name());
     }
-    platform_state_dir()
+    #[cfg(test)]
+    {
+        test_profile().join("state").join(app_dir_name())
+    }
+    #[cfg(not(test))]
+    {
+        platform_state_dir()
+    }
+}
+
+/// Test builds: where the fork's own folders go when no XDG folder is set, so no test (nor
+/// one running while another has cleared XDG) writes into the real profile. Wiped and made
+/// once per process, since a process id can repeat.
+#[cfg(test)]
+pub(crate) fn test_profile() -> &'static Path {
+    static PROFILE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PROFILE.get_or_init(|| {
+        let dir = std::env::temp_dir().join(format!("herdr-test-profile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    })
 }
 
 #[cfg(windows)]
 fn platform_config_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("APPDATA") {
-        return PathBuf::from(dir).join(app_dir_name());
+    if let Some(dir) = non_empty_var("APPDATA") {
+        return dir.join(app_dir_name());
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        return PathBuf::from(profile)
-            .join("AppData")
-            .join("Roaming")
-            .join(app_dir_name());
+    if let Some(profile) = non_empty_var("USERPROFILE") {
+        return profile.join("AppData").join("Roaming").join(app_dir_name());
     }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(format!(".config/{}", app_dir_name()));
+    if let Some(home) = non_empty_var("HOME") {
+        return home.join(format!(".config/{}", app_dir_name()));
     }
     std::env::temp_dir().join(app_dir_name())
 }
 
 #[cfg(not(windows))]
 fn platform_config_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(format!(".config/{}", app_dir_name()))
+    if let Some(home) = non_empty_var("HOME") {
+        home.join(format!(".config/{}", app_dir_name()))
     } else {
         std::env::temp_dir().join(app_dir_name())
     }
@@ -70,25 +103,22 @@ fn platform_config_dir() -> PathBuf {
 
 #[cfg(windows)]
 fn platform_state_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(dir).join(app_dir_name());
+    if let Some(dir) = non_empty_var("LOCALAPPDATA") {
+        return dir.join(app_dir_name());
     }
-    if let Ok(profile) = std::env::var("USERPROFILE") {
-        return PathBuf::from(profile)
-            .join("AppData")
-            .join("Local")
-            .join(app_dir_name());
+    if let Some(profile) = non_empty_var("USERPROFILE") {
+        return profile.join("AppData").join("Local").join(app_dir_name());
     }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(format!(".local/state/{}", app_dir_name()));
+    if let Some(home) = non_empty_var("HOME") {
+        return home.join(format!(".local/state/{}", app_dir_name()));
     }
     std::env::temp_dir().join(format!("{}-state", app_dir_name()))
 }
 
 #[cfg(not(windows))]
 fn platform_state_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("HOME") {
-        PathBuf::from(home).join(format!(".local/state/{}", app_dir_name()))
+    if let Some(home) = non_empty_var("HOME") {
+        home.join(format!(".local/state/{}", app_dir_name()))
     } else {
         std::env::temp_dir().join(format!("{}-state", app_dir_name()))
     }
@@ -752,6 +782,65 @@ fn upsert_section_raw(content: &str, section: &str, key: &str, value: &str) -> S
 mod tests {
     use super::*;
 
+    // Test builds never fall back to the real profile: an unset or empty XDG folder resolves
+    // into the per-process test profile, not where the platform fallback points.
+    #[test]
+    fn test_builds_resolve_unset_or_empty_xdg_into_the_test_profile() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let _env = crate::config::TestEnvVars::saving(&["XDG_CONFIG_HOME", "XDG_STATE_HOME"]);
+        let real_config = platform_config_dir();
+        let real_state = platform_state_dir();
+        for value in [None, Some("")] {
+            for name in ["XDG_CONFIG_HOME", "XDG_STATE_HOME"] {
+                match value {
+                    Some(value) => std::env::set_var(name, value),
+                    None => std::env::remove_var(name),
+                }
+            }
+            let (config, state) = (config_dir(), state_dir());
+            // Never a folder relative to the working folder.
+            assert!(config.is_absolute() && state.is_absolute(), "{value:?}");
+            assert!(config.starts_with(test_profile()), "{value:?}: {config:?}");
+            assert!(state.starts_with(test_profile()), "{value:?}: {state:?}");
+            assert_ne!(config, real_config);
+            assert_ne!(state, real_state);
+        }
+    }
+
+    // An empty platform variable names no folder: the next fallback applies, not a folder
+    // relative to the working folder.
+    #[test]
+    fn platform_dirs_skip_empty_variables() {
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
+        let _env =
+            crate::config::TestEnvVars::saving(&["APPDATA", "LOCALAPPDATA", "USERPROFILE", "HOME"]);
+        if cfg!(windows) {
+            let profile =
+                std::env::temp_dir().join(format!("herdr-empty-vars-{}", std::process::id()));
+            std::env::set_var("APPDATA", "");
+            std::env::set_var("LOCALAPPDATA", "");
+            std::env::set_var("USERPROFILE", &profile);
+            assert_eq!(
+                platform_config_dir(),
+                profile.join("AppData").join("Roaming").join(app_dir_name())
+            );
+            assert_eq!(
+                platform_state_dir(),
+                profile.join("AppData").join("Local").join(app_dir_name())
+            );
+        } else {
+            std::env::set_var("HOME", "");
+            assert_eq!(
+                platform_config_dir(),
+                std::env::temp_dir().join(app_dir_name())
+            );
+            assert_eq!(
+                platform_state_dir(),
+                std::env::temp_dir().join(format!("{}-state", app_dir_name()))
+            );
+        }
+    }
+
     #[test]
     fn app_dir_name_isolates_the_fork_from_a_stock_install() {
         if cfg!(debug_assertions) {
@@ -788,6 +877,8 @@ mod tests {
 
     #[test]
     fn config_diagnostic_summary_uses_compact_actionable_banner() {
+        // The summary names the config file, which other tests point elsewhere.
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let diagnostics = vec![
             "one".to_string(),
             "two".to_string(),
@@ -804,6 +895,8 @@ mod tests {
 
     #[test]
     fn config_diagnostic_summary_reports_unknown_keys_compactly() {
+        // The summary names the config file, which other tests point elsewhere.
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let diagnostics = vec![
             "unknown config key ui.mouse_captur; ignoring key".to_string(),
             "unknown config key keys.new_tabb; ignoring key".to_string(),
@@ -817,6 +910,8 @@ mod tests {
 
     #[test]
     fn config_diagnostic_summary_keeps_mixed_diagnostics_generic() {
+        // The summary names the config file, which other tests point elsewhere.
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let diagnostics = vec![
             "invalid ui config: invalid type: string; keeping current ui settings".to_string(),
             "unknown config key keys.new_tabb; ignoring key".to_string(),
@@ -830,6 +925,8 @@ mod tests {
 
     #[test]
     fn config_diagnostic_summary_reports_default_fallback() {
+        // The summary names the config file, which other tests point elsewhere.
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let diagnostics = vec![
             "config parse error: TOML parse error at line 33, column 8\n   |\n33 | type = \"popup\"\n   |        ^^^^^^^\nunknown variant `popup`; using defaults"
                 .to_string(),
@@ -843,6 +940,8 @@ mod tests {
 
     #[test]
     fn config_diagnostic_summary_reports_unreadable_config_impact() {
+        // The summary names the config file, which other tests point elsewhere.
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let startup = vec!["config read error: permission denied; using defaults".to_string()];
         assert_eq!(
             config_diagnostic_summary(&startup).as_deref(),
@@ -859,6 +958,8 @@ mod tests {
 
     #[test]
     fn config_diagnostic_summary_reports_retained_live_config() {
+        // The summary names the config file, which other tests point elsewhere.
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let diagnostics = vec![
             "config parse error: TOML parse error at line 7, column 4; keeping current config"
                 .to_string(),
