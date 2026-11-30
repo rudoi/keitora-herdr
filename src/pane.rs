@@ -141,9 +141,7 @@ fn apply_pane_env_source_with(
 ) {
     match carrier {
         Some(value) if value == PANE_ENV_PROCESS => {}
-        None => return,
-        Some(value) if value.is_empty() => return,
-        Some(value) => {
+        Some(value) if !value.is_empty() => {
             static WARNED: std::sync::Once = std::sync::Once::new();
             WARNED.call_once(|| {
                 warn!(
@@ -153,6 +151,7 @@ fn apply_pane_env_source_with(
             });
             return;
         }
+        _ => return,
     }
     let explicit: Vec<(String, String)> = cmd
         .iter_extra_env_as_str()
