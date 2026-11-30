@@ -166,10 +166,17 @@ impl ClientWriter {
         Self::for_queue(ClientWriterQueue::with_stream_budget(stream_budget))
     }
 
-    /// Runs `hook` as each Snapshot is queued on this writer's stream lane.
+    /// Runs `hook` as each subscribe Snapshot is queued on this writer's
+    /// stream lane (see `ClientWriterQueue::on_snapshot` for its limits).
     #[cfg(test)]
     pub(crate) fn test_on_snapshot(&self, hook: Box<dyn Fn() + Send>) {
         *self.control.queue.on_snapshot.lock().unwrap() = Some(SnapshotHook(hook));
+    }
+
+    /// Ends the writer thread's side: every later push is refused.
+    #[cfg(test)]
+    pub(crate) fn test_close_writer(&self) {
+        self.control.queue.close_writer();
     }
 
     /// Everything the writer thread would do next, in its order, without
@@ -399,8 +406,10 @@ impl ClientRenderWriter {
 struct ClientWriterQueue {
     state: Mutex<ClientWriterQueueState>,
     ready: Condvar,
-    /// Runs as each Snapshot is queued, outside the queue lock: what a client's
-    /// reader thread may do the moment its Snapshot is on the way.
+    /// Runs as each subscribe Snapshot is queued (not a resync's), outside the
+    /// queue lock but under the pane's core lock: what a client's reader thread
+    /// may do the moment its Snapshot is on the way. It must not read the
+    /// pane's terminal (a bracketed paste does), or it deadlocks.
     #[cfg(test)]
     on_snapshot: Mutex<Option<SnapshotHook>>,
 }

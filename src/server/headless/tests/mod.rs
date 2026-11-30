@@ -9061,6 +9061,38 @@ fn stream_input_sent_as_the_snapshot_is_queued_reaches_the_pane() {
     });
 }
 
+// A client whose writer is gone before its Snapshot can be queued is not
+// left as the pane's controller with its input path open.
+#[test]
+fn stream_connect_with_a_dead_writer_leaves_no_controller_or_input() {
+    with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
+        let mut input_rx = insert_stream_input_runtime(server, &terminal_id, b"");
+        let writer =
+            ClientWriter::test_queued(crate::server::client_transport::STREAM_LANE_MAX_BYTES);
+        writer.test_close_writer();
+        let input = crate::server::client_transport::StreamInputSlot::default();
+        server.handle_server_event(ServerEvent::ClientStreamConnected {
+            client_id: 7,
+            target: terminal_id_string.clone(),
+            takeover: false,
+            cols: 100,
+            rows: 30,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            history_rows: 500,
+            writer,
+            input: input.clone(),
+        });
+        assert!(!server.clients.contains_key(&7));
+        assert!(!server
+            .terminal_attach_owners
+            .contains_key(&terminal_id_string));
+        assert!(!input.is_set(), "the input path is closed again");
+        assert!(!input.send(b"x".to_vec()));
+        assert!(input_rx.try_recv().is_err());
+    });
+}
+
 // A controller that is taken over loses its input path before its stream
 // ends: whatever its reader thread still receives is dropped, while the new
 // controller types into the pane.
