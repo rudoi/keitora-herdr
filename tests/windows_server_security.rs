@@ -1,4 +1,4 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): tests launch the renamed keitora-herdr binary and expect its usage text.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): tests launch the renamed keitora-herdr binary and expect its usage text and app folder.
 #![cfg(windows)]
 
 use std::io;
@@ -102,9 +102,9 @@ fn server_integrity_requires_startup_consent_on_both_endpoints() {
         directory,
     };
     let app_dir = if cfg!(debug_assertions) {
-        "herdr-dev"
+        "keitora-herdr-dev"
     } else {
-        "herdr"
+        "keitora-herdr"
     };
     let session_dir = server
         .directory
