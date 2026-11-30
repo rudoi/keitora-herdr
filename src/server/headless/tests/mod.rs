@@ -1,4 +1,4 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream subscription and resync tests.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): byte stream subscription and resync tests; per-server socket folders.
 use super::*;
 
 mod event_fairness;
@@ -60,6 +60,31 @@ fn test_headless_server() -> HeadlessServer {
     test_headless_server_with_event_hub(api::EventHub::default())
 }
 
+/// A folder for one test server's socket. On Windows the socket is a named pipe
+/// named after this path, and it stays taken until the test process exits.
+fn test_server_socket_dir() -> std::path::PathBuf {
+    test_server_socket_dir_at(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    )
+}
+
+fn test_server_socket_dir_at(nanos: u128) -> std::path::PathBuf {
+    static NEXT_DIR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("hh-{}-{nanos}-{n}", std::process::id()))
+}
+
+// Servers started on the same clock tick still get their own socket folders:
+// Windows clocks move in 100 ns steps, and a second pipe with a taken name
+// fails to bind.
+#[test]
+fn test_servers_started_on_one_clock_tick_get_their_own_socket_dirs() {
+    assert_ne!(test_server_socket_dir_at(7), test_server_socket_dir_at(7));
+}
+
 fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServer {
     let config = crate::config::Config::default();
     let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -72,18 +97,12 @@ fn test_headless_server_with_event_hub(event_hub: api::EventHub) -> HeadlessServ
     );
 
     app.state.default_shell = crate::app::exiting_test_command().into();
-    let dir = std::env::temp_dir().join(format!(
-        "hh-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0)
-    ));
+    let dir = test_server_socket_dir();
     let _ = fs::create_dir_all(&dir);
     let socket_path = dir.join("client.sock");
     let _ = fs::remove_file(&socket_path);
-    let listener = bind_local_listener(&socket_path).expect("bind test listener");
+    let listener = bind_local_listener(&socket_path)
+        .unwrap_or_else(|err| panic!("bind test listener at {}: {err}", socket_path.display()));
     let client_socket_identity =
         socket_file_identity(&socket_path).expect("test listener socket identity");
     #[cfg(unix)]
