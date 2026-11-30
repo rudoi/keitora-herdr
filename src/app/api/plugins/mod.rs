@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): the Windows plugin pane path test runs a copy of its own test binary instead of copies of cmd.exe and where.exe.
 mod context;
 mod env;
 mod manifest;
@@ -978,8 +979,17 @@ action = "open"
     /// Wait for non-empty contents at `path`. Shell `>` creates the file empty
     /// before the command writes, so waiting on existence alone can read EOF.
     /// `pump` advances any event loop the command depends on.
-    fn read_capture_when_ready(path: &std::path::Path, mut pump: impl FnMut()) -> String {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    fn read_capture_when_ready(path: &std::path::Path, pump: impl FnMut()) -> String {
+        read_capture_within(path, std::time::Duration::from_secs(5), pump)
+    }
+
+    /// [`read_capture_when_ready`] with its own deadline.
+    fn read_capture_within(
+        path: &std::path::Path,
+        within: std::time::Duration,
+        mut pump: impl FnMut(),
+    ) -> String {
+        let deadline = std::time::Instant::now() + within;
         loop {
             pump();
             if let Ok(contents) = std::fs::read_to_string(path) {
@@ -1635,6 +1645,43 @@ platforms = ["linux", "macos"]
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// The probe's copy of this test binary, as a plugin pane command.
+    #[cfg(windows)]
+    const PROBE_EXE: &str = "herdr-probe.exe";
+    /// The probe test, run by a copy of this test binary.
+    #[cfg(windows)]
+    const PROBE_TEST: &str = "app::api::plugins::tests::plugin_pane_probe";
+    /// The pane env variable that names the probe's slot.
+    #[cfg(windows)]
+    const PANE_SLOT_ENV: &str = "HERDR_TEST_PANE_SLOT";
+    /// Set on every run of a copy of this test binary: the tests that make copies do nothing
+    /// there, so a copy that lost its arguments can never start copying itself again.
+    #[cfg(windows)]
+    const FIXTURE_CHILD_ENV: &str = "HERDR_TEST_FIXTURE_CHILD";
+
+    /// A plugin pane command's stand-in: a copy of this test binary runs this test, which writes
+    /// `capture-<slot>.txt` (the slot, then its working folder) in its working folder, as the
+    /// batch file the `cmd.exe` slots run does. Without a slot it does nothing.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "run by a copy of this test binary as a plugin pane command"]
+    fn plugin_pane_probe() {
+        let Some(slot) = std::env::var_os(PANE_SLOT_ENV) else {
+            return;
+        };
+        let slot = slot.to_string_lossy().into_owned();
+        let cwd = std::env::current_dir().expect("probe working folder");
+        // The arguments it got, so the test sees they reached the command.
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let tmp = format!("capture-{slot}.tmp");
+        std::fs::write(
+            &tmp,
+            format!("{slot}\r\n{}\r\n{}\r\n", cwd.display(), args.join(" ")),
+        )
+        .expect("write the probe capture");
+        std::fs::rename(&tmp, format!("capture-{slot}.txt")).expect("publish the probe capture");
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_plugin_pane_commands_resolve_from_plugin_root_with_cwd_override() {
@@ -1647,29 +1694,54 @@ platforms = ["linux", "macos"]
         app.state.selected = 0;
         app.state.mode = crate::app::Mode::Terminal;
 
-        let root = unique_temp_path("plugin-pane-paths");
+        // The commands run a copy of this test binary as a probe (`plugin_pane_probe`), never
+        // a copy of a Windows system binary (endpoint protection rightly flags a renamed shell).
+        // The copies sit beside the test binary, not in the temp folder.
+        if std::env::var_os(FIXTURE_CHILD_ENV).is_some() {
+            return;
+        }
+        let harness = std::env::current_exe().unwrap();
+        // Fixture folders a failed run left beside the test binary (two copies of it each).
+        if let Ok(entries) = std::fs::read_dir(harness.parent().unwrap()) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("herdr-plugin-pane-paths-")
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        // Beside the test binary, so how deep the target folder is counts towards the root's
+        // length, which must stay under MAX_PATH (asserted below).
+        let root = harness.parent().unwrap().join(format!(
+            "herdr-plugin-pane-paths-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let child_cwd = root.join("child-cwd");
         std::fs::create_dir_all(&child_cwd).unwrap();
         let cleanup_root = root.canonicalize().unwrap();
-        let tool = root.join("tool.exe");
-        let long_where_relative = format!("bin/{}/where.exe", "x".repeat(220));
-        let long_where = root.join(&long_where_relative);
-        std::fs::create_dir_all(long_where.parent().unwrap()).unwrap();
-        let shell = std::env::var_os("ComSpec").expect("ComSpec");
-        std::fs::copy(&shell, &tool).unwrap();
-        let where_exe = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap())
-            .join("System32/where.exe");
-        std::fs::copy(where_exe, &long_where).unwrap();
-        let where_probe = "herdr-long-path-probe.exe";
-        std::fs::write(child_cwd.join(where_probe), b"").unwrap();
+        let tool = root.join(PROBE_EXE);
+        let long_relative = format!("bin/{}/{PROBE_EXE}", "x".repeat(220));
+        let long_probe = root.join(&long_relative);
+        std::fs::create_dir_all(long_probe.parent().unwrap()).unwrap();
+        std::fs::copy(&harness, &tool).unwrap();
+        std::fs::copy(&harness, &long_probe).unwrap();
         assert!(
             root.as_os_str().encode_wide().count()
                 < windows_sys::Win32::Foundation::MAX_PATH as usize
         );
         assert!(
-            long_where.as_os_str().encode_wide().count()
+            long_probe.as_os_str().encode_wide().count()
                 >= windows_sys::Win32::Foundation::MAX_PATH as usize
         );
+        let probe_args =
+            format!(r#""--ignored", "--exact", "{PROBE_TEST}", "--test-threads=1", "-q""#);
         let script = "@echo off\r\n(echo %1&cd)>capture-%1.tmp\r\nmove /y capture-%1.tmp capture-%1.txt >nul\r\n";
         std::fs::write(root.join("slot.cmd"), script).unwrap();
         std::fs::write(child_cwd.join("slot.cmd"), script).unwrap();
@@ -1686,12 +1758,12 @@ platforms = ["windows"]
 [[panes]]
 id = "explicit"
 title = "Explicit"
-command = ["./tool.exe", "/d", "/c", "slot.cmd", "explicit"]
+command = ["./{probe}", {probe_args}]
 
 [[panes]]
 id = "bare"
 title = "Bare"
-command = ["tool.exe", "/d", "/c", "slot.cmd", "bare"]
+command = ["{probe}", {probe_args}]
 
 [[panes]]
 id = "path"
@@ -1701,21 +1773,22 @@ command = ["cmd.exe", "/d", "/c", "slot.cmd", "path"]
 [[panes]]
 id = "absolute"
 title = "Absolute"
-command = ['{}', "/d", "/c", "slot.cmd", "absolute"]
+command = ['{tool}', {probe_args}]
 
 [[panes]]
 id = "long"
 title = "Long executable"
-command = ['./{}', "{}"]
+command = ['./{long}', {probe_args}]
 
 [[panes]]
 id = "default"
 title = "Default cwd"
 command = ["cmd.exe", "/d", "/c", "slot.cmd", "default"]
 "#,
-                tool.display(),
-                long_where_relative,
-                where_probe
+                probe = PROBE_EXE,
+                probe_args = probe_args,
+                tool = tool.display(),
+                long = long_relative,
             ),
         );
         link_manifest(&mut app, &root);
@@ -1742,46 +1815,38 @@ command = ["cmd.exe", "/d", "/c", "slot.cmd", "default"]
                     direction: None,
                     cwd: cwd.map(|path| path.display().to_string()),
                     focus: false,
-                    env: std::collections::HashMap::new(),
+                    env: std::collections::HashMap::from([
+                        (PANE_SLOT_ENV.to_string(), entrypoint.to_string()),
+                        (FIXTURE_CHILD_ENV.to_string(), "1".to_string()),
+                    ]),
                 }),
             });
-            let ResponseResult::PluginPaneOpened { plugin_pane } = response_result(&open) else {
+            let ResponseResult::PluginPaneOpened { .. } = response_result(&open) else {
                 panic!("failed to open {entrypoint} plugin pane: {open}");
             };
-            if entrypoint == "long" {
-                let Some((ws_idx, pane_id)) = app.parse_pane_id(&plugin_pane.pane.pane_id) else {
-                    panic!("opened pane id should parse");
-                };
-                let runtime = app
-                    .state
-                    .runtime_for_pane_in_workspace(&app.terminal_runtimes, ws_idx, pane_id)
-                    .expect("long executable pane runtime");
-                let expected = child_cwd.join(where_probe).canonicalize().unwrap();
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                loop {
-                    // The pane is a narrow split, so the long path wraps across many rows.
-                    let text = runtime.recent_unwrapped_text(400);
-                    if text.lines().any(|line| {
-                        std::fs::canonicalize(line.trim()).is_ok_and(|path| path == expected)
-                    }) {
-                        break;
-                    }
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "long where.exe output missing from pane: {text:?}"
-                    );
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                continue;
-            }
-            let capture = read_capture_when_ready(
+            // A fresh copy of the test binary may be scanned before its first run.
+            let within = if matches!(entrypoint, "path" | "default") {
+                std::time::Duration::from_secs(5)
+            } else {
+                std::time::Duration::from_secs(60)
+            };
+            let capture = read_capture_within(
                 &expected_cwd.join(format!("capture-{entrypoint}.txt")),
+                within,
                 || {},
             );
             let mut lines = capture.lines();
             assert_eq!(lines.next(), Some(entrypoint));
             let actual_cwd = std::fs::canonicalize(lines.next().expect("captured cwd")).unwrap();
             assert_eq!(actual_cwd, expected_cwd.canonicalize().unwrap());
+            if !matches!(entrypoint, "path" | "default") {
+                // The manifest's arguments reached the probe.
+                assert_eq!(
+                    lines.next(),
+                    Some(format!("--ignored --exact {PROBE_TEST} --test-threads=1 -q").as_str()),
+                    "{entrypoint}"
+                );
+            }
         }
 
         for (_, runtime) in app.terminal_runtimes.drain() {

@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): the Windows relative executable test runs a copy of its own test binary instead of a copy of where.exe.
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -186,18 +187,25 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_explicit_relative_executable_runs_from_working_directory() {
-        let root = std::env::temp_dir().join(format!(
+        // Set on the copy's run, as the plugin pane test does, so a copy that lost its
+        // arguments never starts copying itself again.
+        const FIXTURE_CHILD_ENV: &str = "HERDR_TEST_FIXTURE_CHILD";
+        if std::env::var_os(FIXTURE_CHILD_ENV).is_some() {
+            return;
+        }
+        // A copy of this test binary, beside it (never a copy of a Windows system binary,
+        // which endpoint protection rightly flags); `--list` runs nothing and exits 0.
+        let source = std::env::current_exe().expect("this test binary");
+        let root = source.parent().expect("test binary folder").join(format!(
             "herdr-plugin-relative-command-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&root).expect("create relative command fixture");
-        let source = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"))
-            .join("System32")
-            .join("where.exe");
-        let executable = root.join("tool.exe");
-        std::fs::copy(source, &executable).expect("copy relative command fixture");
+        let executable = root.join("herdr-probe.exe");
+        std::fs::copy(&source, &executable).expect("copy relative command fixture");
 
-        let output = command_for_argv_in_dir("./tool.exe", &["/?".to_string()], &root)
+        let output = command_for_argv_in_dir("./herdr-probe.exe", &["--list".to_string()], &root)
+            .env(FIXTURE_CHILD_ENV, "1")
             .output()
             .expect("run relative executable");
         let _ = std::fs::remove_dir_all(&root);
