@@ -2096,9 +2096,7 @@ impl GhosttyPaneTerminal {
             history_rows,
             max_bytes,
         )?;
-        // A lane whose writer is gone takes nothing: the client is told the
-        // stream is unavailable (and removed) rather than kept as a controller
-        // with no subscription.
+        // A lane whose writer is gone fails the subscribe.
         lane.push_snapshot(snapshot)
             .map_err(|_| StreamSnapshotError::Unavailable)?;
         core.stream

@@ -169,14 +169,8 @@ impl ClientWriter {
     /// Runs `hook` as each subscribe Snapshot is queued on this writer's
     /// stream lane (see `ClientWriterQueue::on_snapshot` for its limits).
     #[cfg(test)]
-    pub(crate) fn test_on_snapshot(&self, hook: Box<dyn Fn() + Send>) {
-        *self.control.queue.on_snapshot.lock().unwrap() = Some(SnapshotHook(hook));
-    }
-
-    /// Ends the writer thread's side: every later push is refused.
-    #[cfg(test)]
-    pub(crate) fn test_close_writer(&self) {
-        self.control.queue.close_writer();
+    pub(crate) fn test_on_snapshot(&self, hook: impl Fn() + Send + 'static) {
+        *self.control.queue.on_snapshot.lock().unwrap() = Some(SnapshotHook(Box::new(hook)));
     }
 
     /// Everything the writer thread would do next, in its order, without
@@ -510,22 +504,26 @@ impl ClientWriterQueue {
     fn push_stream_unbounded(&self, item: StreamLaneItem) -> Result<(), StreamPushError> {
         #[cfg(test)]
         let snapshot = matches!(item, StreamLaneItem::Snapshot(_));
-        {
-            let mut state = self.lock_state();
-            if !state.writer_alive {
-                return Err(StreamPushError::Disconnected);
-            }
-            state.stream_bytes += item.budget_bytes();
-            state.stream.push_back(item);
-            self.ready.notify_one();
+        let mut state = self.lock_state();
+        if !state.writer_alive {
+            return Err(StreamPushError::Disconnected);
         }
+        state.stream_bytes += item.budget_bytes();
+        state.stream.push_back(item);
+        self.ready.notify_one();
+        drop(state);
         #[cfg(test)]
         if snapshot {
-            if let Some(SnapshotHook(hook)) = &*self.on_snapshot.lock().unwrap() {
-                hook();
-            }
+            self.run_snapshot_hook();
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    fn run_snapshot_hook(&self) {
+        if let Some(SnapshotHook(hook)) = &*self.on_snapshot.lock().unwrap() {
+            hook();
+        }
     }
 
     fn mark_stream_overflowed(&self) {

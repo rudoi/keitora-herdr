@@ -1987,13 +1987,13 @@ impl HeadlessServer {
         // From here the client's reader thread writes input straight to the
         // pane. It opens before the Snapshot is queued: the client types as soon
         // as it has the Snapshot, and its reader thread can take that input
-        // before this thread runs another line. Removal and takeover clear the
-        // slot before the stream ends.
+        // before this thread runs another line. Removal and takeover (and a
+        // failed subscribe, through `end_byte_stream`) clear the slot before
+        // the stream ends.
         input.set(Box::new(runtime.stream_input_handle()));
         // Subscribing after the resize puts the applied size in the Snapshot;
         // the resize event went only to earlier subscribers.
         if let Err(err) = runtime.stream_subscribe(client_id, Box::new(lane), history_rows) {
-            input.clear();
             let reason = match err {
                 crate::pane::StreamSnapshotError::TooLarge => {
                     protocol::StreamEndReason::SnapshotTooLarge

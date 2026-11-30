@@ -8427,8 +8427,26 @@ fn connect_stream_test_client_with_budget(
     takeover: bool,
     stream_budget: usize,
 ) -> StreamTestClient {
-    let writer = ClientWriter::test_queued(stream_budget);
-    let input = crate::server::client_transport::StreamInputSlot::default();
+    connect_stream_test_client_with(
+        server,
+        client_id,
+        target,
+        takeover,
+        ClientWriter::test_queued(stream_budget),
+        crate::server::client_transport::StreamInputSlot::default(),
+    )
+}
+
+/// As `connect_stream_test_client`, over a writer and input slot the test
+/// prepared.
+fn connect_stream_test_client_with(
+    server: &mut HeadlessServer,
+    client_id: u64,
+    target: &str,
+    takeover: bool,
+    writer: ClientWriter,
+    input: crate::server::client_transport::StreamInputSlot,
+) -> StreamTestClient {
     assert!(
         !server.handle_server_event(ServerEvent::ClientStreamConnected {
             client_id,
@@ -9035,22 +9053,11 @@ fn stream_input_sent_as_the_snapshot_is_queued_reaches_the_pane() {
         let delivered = std::sync::Arc::new(std::sync::Mutex::new(None));
         {
             let (input, delivered) = (input.clone(), delivered.clone());
-            writer.test_on_snapshot(Box::new(move || {
+            writer.test_on_snapshot(move || {
                 *delivered.lock().unwrap() = Some(input.send(b"x".to_vec()));
-            }));
+            });
         }
-        server.handle_server_event(ServerEvent::ClientStreamConnected {
-            client_id: 7,
-            target: terminal_id_string.clone(),
-            takeover: false,
-            cols: 100,
-            rows: 30,
-            cell_width_px: 8,
-            cell_height_px: 16,
-            history_rows: 500,
-            writer: writer.clone(),
-            input: input.clone(),
-        });
+        connect_stream_test_client_with(server, 7, &terminal_id_string, false, writer, input);
         assert_eq!(
             *delivered.lock().unwrap(),
             Some(true),
@@ -9069,20 +9076,16 @@ fn stream_connect_with_a_dead_writer_leaves_no_controller_or_input() {
         let mut input_rx = insert_stream_input_runtime(server, &terminal_id, b"");
         let writer =
             ClientWriter::test_queued(crate::server::client_transport::STREAM_LANE_MAX_BYTES);
-        writer.test_close_writer();
+        writer.test_close();
         let input = crate::server::client_transport::StreamInputSlot::default();
-        server.handle_server_event(ServerEvent::ClientStreamConnected {
-            client_id: 7,
-            target: terminal_id_string.clone(),
-            takeover: false,
-            cols: 100,
-            rows: 30,
-            cell_width_px: 8,
-            cell_height_px: 16,
-            history_rows: 500,
+        connect_stream_test_client_with(
+            server,
+            7,
+            &terminal_id_string,
+            false,
             writer,
-            input: input.clone(),
-        });
+            input.clone(),
+        );
         assert!(!server.clients.contains_key(&7));
         assert!(!server
             .terminal_attach_owners
