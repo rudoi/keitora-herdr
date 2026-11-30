@@ -100,6 +100,68 @@ where
     })
 }
 
+/// Server env var that Keitora's sandbox sets so panes are built from this server's own
+/// env only: on Windows the pane builder otherwise layers the machine and user registry
+/// env over it. Exactly `process` selects that; unset, panes keep the stock env.
+pub(crate) const PANE_ENV_CARRIER: &str = "KEITORA_PANE_ENV";
+const PANE_ENV_PROCESS: &str = "process";
+
+/// Builds a pane command's env: its source first (see [`PANE_ENV_CARRIER`]), then the
+/// terminal env, then the launch env. Every pane spawn goes through here, so the source
+/// reset always runs before anything is added or removed.
+fn prepare_pane_command(cmd: &mut CommandBuilder, launch_env: &PaneLaunchEnv) {
+    apply_pane_env_source(cmd);
+    apply_pane_terminal_env(cmd);
+    apply_pane_launch_env(cmd, launch_env);
+}
+
+fn apply_pane_env_source(cmd: &mut CommandBuilder) {
+    apply_pane_env_source_with(
+        cmd,
+        std::env::var_os(PANE_ENV_CARRIER).as_deref(),
+        std::env::vars_os(),
+    );
+}
+
+/// In process mode, replaces the builder's base env (the process env and, on Windows, the
+/// registry's) with `process_env`, keeping the vars the builder set itself and leaving the
+/// carrier out. Otherwise the builder is left as it is; a carrier value other than
+/// `process` is reported once, so a misspelt one does not pass silently.
+fn apply_pane_env_source_with(
+    cmd: &mut CommandBuilder,
+    carrier: Option<&std::ffi::OsStr>,
+    process_env: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) {
+    match carrier {
+        Some(value) if value == PANE_ENV_PROCESS => {}
+        None => return,
+        Some(value) if value.is_empty() => return,
+        Some(value) => {
+            static WARNED: std::sync::Once = std::sync::Once::new();
+            WARNED.call_once(|| {
+                warn!(
+                    "{PANE_ENV_CARRIER}={value:?} is not `{PANE_ENV_PROCESS}`; panes keep the \
+                     stock environment"
+                );
+            });
+            return;
+        }
+    }
+    let explicit: Vec<(String, String)> = cmd
+        .iter_extra_env_as_str()
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect();
+    cmd.env_clear();
+    for (key, value) in process_env {
+        cmd.env(key, value);
+    }
+    // Looked up as the platform compares names (without case on Windows).
+    cmd.env_remove(PANE_ENV_CARRIER);
+    for (key, value) in explicit {
+        cmd.env(key, value);
+    }
+}
+
 fn apply_pane_terminal_env(cmd: &mut CommandBuilder) {
     // Each pane is rendered by herdr's own terminal layer, not the outer terminal
     // that launched the app. Advertising the inherited TERM leaks the host terminal
@@ -2440,8 +2502,7 @@ impl PaneRuntime {
             uses_windows_powershell_pane_shell(shell_config);
         let mut cmd = pane_shell_command_builder(shell_config)?;
         cmd.cwd(crate::platform::normalize_cwd_for_launch(&cwd));
-        apply_pane_terminal_env(&mut cmd);
-        apply_pane_launch_env(&mut cmd, launch_env);
+        prepare_pane_command(&mut cmd, launch_env);
         Self::spawn_command_builder(
             pane_id,
             rows,
@@ -2482,8 +2543,7 @@ impl PaneRuntime {
     ) -> std::io::Result<Self> {
         let mut cmd = crate::platform::pane_custom_command_pty_builder(command);
         cmd.cwd(crate::platform::normalize_cwd_for_launch(&cwd));
-        apply_pane_terminal_env(&mut cmd);
-        apply_pane_launch_env(&mut cmd, launch_env);
+        prepare_pane_command(&mut cmd, launch_env);
         Self::spawn_command_builder(
             pane_id,
             rows,
@@ -2529,8 +2589,7 @@ impl PaneRuntime {
             cmd.arg(arg);
         }
         cmd.cwd(crate::platform::normalize_cwd_for_launch(&cwd));
-        apply_pane_terminal_env(&mut cmd);
-        apply_pane_launch_env(&mut cmd, launch_env);
+        prepare_pane_command(&mut cmd, launch_env);
         Self::spawn_command_builder(
             pane_id,
             rows,
@@ -6929,5 +6988,113 @@ mod tests {
             rx.recv().await,
             Some(AppEvent::CodexPromptObserved { ready: true, .. })
         ));
+    }
+
+    // ── The pane env source ──
+
+    fn env_pairs(cmd: &CommandBuilder) -> Vec<(String, String)> {
+        cmd.iter_full_env_as_str()
+            .map(|(key, value)| (key.to_owned(), value.to_owned()))
+            .collect()
+    }
+
+    fn env_keys(cmd: &CommandBuilder) -> std::collections::BTreeSet<String> {
+        cmd.iter_full_env_as_str()
+            .map(|(key, _)| key.to_ascii_lowercase())
+            .collect()
+    }
+
+    fn process_env(pairs: &[(&str, &str)]) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).into(), (*value).into()))
+            .collect()
+    }
+
+    #[test]
+    fn pane_env_source_without_the_carrier_leaves_the_stock_env() {
+        for carrier in [None, Some(""), Some("Process"), Some("registry")] {
+            let mut cmd = CommandBuilder::new("shell");
+            cmd.env("EXPLICIT", "kept");
+            let before = env_pairs(&cmd);
+            apply_pane_env_source_with(
+                &mut cmd,
+                carrier.map(std::ffi::OsStr::new),
+                process_env(&[("ONLY_PROCESS", "1")]),
+            );
+            assert_eq!(env_pairs(&cmd), before, "carrier {carrier:?}");
+        }
+    }
+
+    #[test]
+    fn pane_env_source_in_process_mode_takes_the_process_env_only() {
+        // The builder's base is this process's env plus, on Windows, the registry's.
+        let mut cmd = CommandBuilder::new("shell");
+        assert!(cmd.get_env("PATH").is_some(), "the base env has a PATH");
+        cmd.env("EXPLICIT", "kept");
+        apply_pane_env_source_with(
+            &mut cmd,
+            Some(std::ffi::OsStr::new("process")),
+            process_env(&[
+                ("ONLY_PROCESS", "1"),
+                ("SystemRoot", "C:\\Windows"),
+                ("KEITORA_PANE_ENV", "process"),
+            ]),
+        );
+        assert_eq!(
+            env_keys(&cmd),
+            ["explicit", "only_process", "systemroot"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            "the base env is gone, the explicit var stays, the carrier is left out"
+        );
+        assert_eq!(cmd.get_env("EXPLICIT"), Some(OsStr::new("kept")));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pane_env_source_leaves_out_the_carrier_in_any_case() {
+        let mut cmd = CommandBuilder::new("shell");
+        apply_pane_env_source_with(
+            &mut cmd,
+            Some(std::ffi::OsStr::new("process")),
+            process_env(&[("keitora_pane_env", "process"), ("ONLY_PROCESS", "1")]),
+        );
+        assert_eq!(cmd.get_env("KEITORA_PANE_ENV"), None);
+        assert_eq!(cmd.get_env("keitora_pane_env"), None);
+    }
+
+    /// A pane command built under the carrier holds the given process env and herdr's
+    /// terminal vars, and nothing the registry adds.
+    #[test]
+    fn a_pane_command_under_the_carrier_has_no_registry_env() {
+        let injected = process_env(&[
+            ("ONLY_PROCESS", "1"),
+            ("PATH", "C:\\sandbox\\bin"),
+            ("KEITORA_PANE_ENV", "process"),
+        ]);
+        let mut cmd = CommandBuilder::new("shell");
+        #[cfg(windows)]
+        assert!(
+            cmd.get_env("OS").is_some(),
+            "the machine registry env defines OS, so the base env has it"
+        );
+        apply_pane_env_source_with(&mut cmd, Some(OsStr::new("process")), injected.clone());
+        apply_pane_terminal_env(&mut cmd);
+
+        // What the same steps make from the injected env alone.
+        let mut expected = CommandBuilder::new("shell");
+        expected.env_clear();
+        for (key, value) in injected {
+            expected.env(key, value);
+        }
+        expected.env_remove("KEITORA_PANE_ENV");
+        apply_pane_terminal_env(&mut expected);
+
+        assert_eq!(env_keys(&cmd), env_keys(&expected));
+        assert_eq!(cmd.get_env("OS"), None);
+        assert_eq!(cmd.get_env("PATH"), Some(OsStr::new("C:\\sandbox\\bin")));
+        assert_eq!(cmd.get_env("TERM"), Some(OsStr::new(PANE_TERM)));
     }
 }
