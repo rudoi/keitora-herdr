@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): each Unix test socket path gets a counter.
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -578,13 +579,13 @@ mod tests {
         std::fs::remove_dir_all(config_home).unwrap();
     }
 
+    /// A socket path no other test in this process gets; short, since a Unix socket
+    /// path is limited to about 100 bytes.
     #[cfg(unix)]
     fn unique_test_path(name: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        std::env::temp_dir().join(format!("herdr-{name}-{}-{nanos}", std::process::id()))
+        static NEXT_PATH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = NEXT_PATH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        std::env::temp_dir().join(format!("herdr-{name}-{}-{n}", std::process::id()))
     }
 
     #[cfg(unix)]
