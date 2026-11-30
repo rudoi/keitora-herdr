@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): tests share one environment lock and put back the variables they change.
 //! Auto-detect launch behavior for the `herdr` command.
 //!
 //! When the user runs `herdr` with no subcommand:
@@ -416,9 +417,9 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::sync::{Mutex, OnceLock};
 
+    // The one lock every test that changes the process environment takes.
     fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+        crate::config::test_config_env_lock()
     }
 
     fn unique_test_dir(name: &str) -> std::path::PathBuf {
@@ -636,6 +637,7 @@ test "$sid" = "$$"
     #[test]
     fn validate_running_server_compatibility_names_session_commands_for_protocol_mismatch() {
         let _guard = env_lock().lock().unwrap();
+        let _env = crate::config::TestEnvVars::saving(&["XDG_CONFIG_HOME"]);
         let dir = unique_test_dir("named-protocol");
         std::env::set_var("XDG_CONFIG_HOME", &dir);
         std::env::set_var(crate::session::SESSION_ENV_VAR, "work");

@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): tests share one environment lock and put back the variables they change.
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1159,9 +1160,9 @@ mod tests {
     use std::sync::{Mutex, OnceLock};
     use tokio::sync::mpsc;
 
+    // The one lock every test that changes the process environment takes.
     fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+        crate::config::test_config_env_lock()
     }
 
     fn unique_test_path(name: &str) -> PathBuf {
@@ -1341,6 +1342,7 @@ mod tests {
     #[test]
     fn socket_path_defaults_to_config_dir_even_when_xdg_runtime_dir_is_set() {
         let _guard = env_lock().lock().unwrap();
+        let _env = crate::config::TestEnvVars::saving(&["XDG_CONFIG_HOME", "XDG_RUNTIME_DIR"]);
         let config_home = unique_test_path("socket-default-config-home");
         let runtime_dir = unique_test_path("socket-default-runtime");
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
@@ -1361,6 +1363,7 @@ mod tests {
     #[test]
     fn socket_path_uses_named_session_dir() {
         let _guard = env_lock().lock().unwrap();
+        let _env = crate::config::TestEnvVars::saving(&["XDG_CONFIG_HOME"]);
         let config_home = unique_test_path("socket-named-config-home");
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
         crate::session::clear_explicit_session_for_test();

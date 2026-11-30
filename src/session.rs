@@ -1,4 +1,4 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): each Unix test socket path gets a counter.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): each Unix test socket path gets a counter; tests share one environment lock and put back the variables they change.
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -675,6 +675,7 @@ mod tests {
     #[test]
     fn stop_session_times_out_when_socket_stays_open_without_response() {
         let _guard = env_lock().lock().unwrap();
+        let _env = crate::config::TestEnvVars::saving(&["XDG_CONFIG_HOME"]);
         let config_home = PathBuf::from(format!("/tmp/hs-stop-open-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
         let session_name = "silent";
@@ -852,6 +853,7 @@ mod tests {
     #[test]
     fn configure_from_args_maps_default_session_name_to_default_path() {
         let _guard = env_lock().lock().unwrap();
+        let _env = crate::config::TestEnvVars::saving(&["XDG_CONFIG_HOME"]);
         let config_home =
             std::env::temp_dir().join(format!("herdr-session-default-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
@@ -905,6 +907,7 @@ mod tests {
     #[test]
     fn env_default_session_name_uses_default_path() {
         let _guard = env_lock().lock().unwrap();
+        let _env = crate::config::TestEnvVars::saving(&["XDG_CONFIG_HOME"]);
         let config_home =
             std::env::temp_dir().join(format!("herdr-env-session-default-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
@@ -1001,6 +1004,7 @@ mod tests {
     #[test]
     fn explicit_session_socket_ignores_inherited_socket_override() {
         let _guard = env_lock().lock().unwrap();
+        let _env = crate::config::TestEnvVars::saving(&["XDG_CONFIG_HOME"]);
         let config_home =
             std::env::temp_dir().join(format!("herdr-session-precedence-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
@@ -1069,6 +1073,7 @@ mod tests {
     #[test]
     fn stop_session_fails_when_socket_remains_reachable_after_timeout() {
         let _guard = env_lock().lock().unwrap();
+        let _env = crate::config::TestEnvVars::saving(&["XDG_CONFIG_HOME"]);
         let config_home = PathBuf::from(format!("/tmp/hs-stop-{}", std::process::id()));
         std::env::set_var("XDG_CONFIG_HOME", &config_home);
         let session_name = "slow";
@@ -1139,6 +1144,7 @@ mod tests {
     #[test]
     fn list_sessions_skips_reserved_default_directory() {
         let _guard = env_lock().lock().unwrap();
+        let _env = crate::config::TestEnvVars::saving(&["XDG_CONFIG_HOME"]);
         let config_home =
             std::env::temp_dir().join(format!("herdr-session-list-{}", std::process::id()));
         let sessions_dir = config_home

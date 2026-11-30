@@ -1,4 +1,4 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): the Windows plugin pane path test runs a copy of its own test binary instead of copies of cmd.exe and where.exe, and its cmd panes name their script by path.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): the Windows plugin pane path test runs a copy of its own test binary instead of copies of cmd.exe and where.exe, and its cmd panes name their script by path; tests that read plugin folders take the environment lock.
 mod context;
 mod env;
 mod manifest;
@@ -1072,6 +1072,8 @@ action = "bootstrap"
 
     #[test]
     fn plugin_link_creates_stable_config_and_state_dirs() {
+        // The plugin folders follow XDG, which other tests change under this lock.
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let mut app = test_app();
         let root = unique_temp_path("plugin-link-dirs");
         let config_dir = super::env::plugin_config_dir("example.config-dirs");
@@ -1101,6 +1103,8 @@ platforms = ["linux", "macos", "windows"]
 
     #[test]
     fn plugin_link_seeds_stable_config_dir_from_legacy_unhashed_dir() {
+        // The plugin folders follow XDG, which other tests change under this lock.
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let mut app = test_app();
         let root = unique_temp_path("plugin-link-legacy-config");
         let config_dir = super::env::plugin_config_dir("example.legacy-config");
@@ -2099,6 +2103,8 @@ command = ["sh", "-c", "printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n%s\n' \"$PWD\" \
     #[cfg(unix)]
     #[tokio::test]
     async fn plugin_pane_open_injects_plugin_paths_and_protects_overrides() {
+        // The plugin folders follow XDG, which other tests change under this lock.
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let mut app = test_app();
         app.state.workspaces = vec![crate::workspace::Workspace::test_new("plugin-path-env")];
         app.state.ensure_test_terminals();
@@ -2938,6 +2944,8 @@ command = ["sh", "-c", "printf '%s' \"$HERDR_PLUGIN_ACTION_ID\""]
     #[cfg(unix)]
     #[test]
     fn manifest_action_invoke_injects_plugin_paths() {
+        // The plugin folders follow XDG, which other tests change under this lock.
+        let _guard = crate::config::test_config_env_lock().lock().unwrap();
         let mut app = test_app();
         let root = unique_temp_path("plugin-action-path-env");
         write_manifest_content(

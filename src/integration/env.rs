@@ -1,9 +1,9 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): panes get the server's own dir first on PATH and the user's XDG dirs from the server's carriers.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): panes get the server's own dir first on PATH and the user's XDG dirs from the server's carriers; tests share one environment lock and put back the variables they change.
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::MutexGuard;
 
 use portable_pty::CommandBuilder;
 
@@ -270,33 +270,26 @@ pub(crate) fn home_dir() -> io::Result<PathBuf> {
     ))
 }
 
+/// The environment lock, holding the folder variables integration tests change; they
+/// are put back before the lock is released (fields drop in order).
 #[cfg(test)]
 pub(crate) struct IntegrationEnvLock {
+    _env: crate::config::TestEnvVars,
     _guard: MutexGuard<'static, ()>,
-    #[cfg(windows)]
-    appdata: Option<std::ffi::OsString>,
-}
-
-#[cfg(test)]
-impl Drop for IntegrationEnvLock {
-    fn drop(&mut self) {
-        #[cfg(windows)]
-        if let Some(appdata) = self.appdata.take() {
-            std::env::set_var("APPDATA", appdata);
-        } else {
-            std::env::remove_var("APPDATA");
-        }
-    }
 }
 
 #[cfg(test)]
 pub(crate) fn integration_env_lock() -> IntegrationEnvLock {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    let guard = LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    // The config tests' lock: both sides change the XDG and app data folders.
+    let guard = crate::config::test_config_env_lock().lock().unwrap();
     IntegrationEnvLock {
+        _env: crate::config::TestEnvVars::saving(&[
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+        ]),
         _guard: guard,
-        #[cfg(windows)]
-        appdata: std::env::var_os("APPDATA"),
     }
 }
 

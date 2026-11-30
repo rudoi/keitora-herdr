@@ -1,4 +1,4 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): self-update and the update check are disabled; manifest URLs cannot resolve.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): self-update and the update check are disabled; manifest URLs cannot resolve; tests share one environment lock and put back the variables they change.
 //! Self-update mechanism.
 //!
 //! Checks the hosted herdr.dev update manifest for newer versions.
@@ -2621,9 +2621,9 @@ mod tests {
         );
     }
 
+    // The one lock every test that changes the process environment takes.
     fn env_lock() -> &'static Mutex<()> {
-        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        LOCK.get_or_init(|| Mutex::new(()))
+        crate::config::test_config_env_lock()
     }
 
     fn unique_test_socket_path(name: &str) -> std::path::PathBuf {
@@ -3192,6 +3192,7 @@ mod tests {
     #[test]
     fn plain_update_targets_all_running_sessions() {
         let _guard = env_lock().lock().unwrap();
+        let _env = crate::config::TestEnvVars::saving(&["XDG_CONFIG_HOME"]);
         let config_home = set_test_config_home("all-sessions");
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
@@ -3222,6 +3223,7 @@ mod tests {
     #[test]
     fn explicit_session_update_targets_only_that_session() {
         let _guard = env_lock().lock().unwrap();
+        let _env = crate::config::TestEnvVars::saving(&["XDG_CONFIG_HOME"]);
         let config_home = set_test_config_home("explicit-session");
         std::env::set_var(crate::api::SOCKET_PATH_ENV_VAR, "/tmp/ignored-herdr.sock");
         std::env::remove_var(crate::session::SESSION_ENV_VAR);
@@ -3276,6 +3278,7 @@ mod tests {
     #[test]
     fn plain_update_errors_when_named_session_has_client_socket_without_status_api() {
         let _guard = env_lock().lock().unwrap();
+        let _env = crate::config::TestEnvVars::saving(&["XDG_CONFIG_HOME"]);
         let config_home = set_test_config_home("client-only-session");
         std::env::remove_var(crate::api::SOCKET_PATH_ENV_VAR);
         std::env::remove_var(crate::session::SESSION_ENV_VAR);

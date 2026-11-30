@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): tests share one environment lock and put back the variables they change.
 use crossterm::event::{KeyCode, KeyModifiers};
 
 mod io;
@@ -88,6 +89,36 @@ pub(crate) fn app_dir_name() -> &'static str {
 pub(crate) fn test_config_env_lock() -> &'static std::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+/// Test-only: the named environment variables as they were when it was made, put back
+/// when it drops, even when the test panics. Make it after taking
+/// [`test_config_env_lock`], so it drops before the lock is released.
+#[cfg(test)]
+pub(crate) struct TestEnvVars(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+#[cfg(test)]
+impl TestEnvVars {
+    pub(crate) fn saving(names: &[&'static str]) -> Self {
+        Self(
+            names
+                .iter()
+                .map(|&name| (name, std::env::var_os(name)))
+                .collect(),
+        )
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestEnvVars {
+    fn drop(&mut self) {
+        for (name, value) in self.0.drain(..).rev() {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
 }
 
 impl Config {
