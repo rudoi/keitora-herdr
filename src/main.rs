@@ -68,7 +68,9 @@ mod worktree;
 
 const DEFAULT_CONFIG: &str = r##"# herdr configuration
 # Place this file at ~/.config/keitora-herdr/config.toml
-# (%APPDATA%\keitora-herdr\config.toml on Windows; keitora-herdr-dev for debug builds)
+# (%APPDATA%\keitora-herdr\config.toml on Windows; keitora-herdr-dev for debug builds).
+# $XDG_CONFIG_HOME/keitora-herdr is used instead when set; HERDR_CONFIG_PATH names
+# another file.
 
 # Show first-run notification setup on startup.
 # Missing also shows onboarding; set false after you've chosen.

@@ -9076,8 +9076,7 @@ fn stream_input_does_not_scroll_reset_the_runtime() {
 fn stream_input_sent_as_the_snapshot_is_queued_reaches_the_pane() {
     with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
         let mut input_rx = insert_stream_input_runtime(server, &terminal_id, b"");
-        let writer =
-            ClientWriter::test_queued(crate::server::client_transport::STREAM_LANE_MAX_BYTES);
+        let writer = queued_test_writer();
         let input = crate::server::client_transport::StreamInputSlot::default();
         let delivered = std::sync::Arc::new(std::sync::Mutex::new(None));
         {
@@ -9103,8 +9102,7 @@ fn stream_input_sent_as_the_snapshot_is_queued_reaches_the_pane() {
 fn stream_connect_with_a_dead_writer_leaves_no_controller_or_input() {
     with_terminal_session_test_server(|server, terminal_id, terminal_id_string, _| {
         let mut input_rx = insert_stream_input_runtime(server, &terminal_id, b"");
-        let writer =
-            ClientWriter::test_queued(crate::server::client_transport::STREAM_LANE_MAX_BYTES);
+        let writer = queued_test_writer();
         writer.test_close();
         let input = crate::server::client_transport::StreamInputSlot::default();
         connect_stream_test_client_with(

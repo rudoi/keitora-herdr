@@ -531,13 +531,29 @@ mod tests {
         )
     }
 
-    /// The timeout for a status command whose output, not its timing, is under test:
-    /// starting a shell on a loaded machine can take seconds, and the clock starts
-    /// before the task is spawned.
+    /// For tests of a command's output, not its timing: a loaded machine's shell start
+    /// can take seconds, and the clock starts before the task is spawned.
     const OUTPUT_TEST_TIMEOUT: Duration = Duration::from_secs(60);
-    /// How long such a test waits for the command's event: past its own timeout, so a
-    /// timed-out command still reports (as an error the assert prints).
-    const OUTPUT_TEST_WAIT: Duration = Duration::from_secs(65);
+    /// Past the command's own timeout, so a timed-out command still reports its error.
+    const OUTPUT_TEST_WAIT: Duration = Duration::from_secs(OUTPUT_TEST_TIMEOUT.as_secs() + 5);
+
+    /// Runs `command` as status segment 3 of generation 7 and returns its event.
+    async fn status_command_event(command: &str) -> AppEvent {
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(1);
+        spawn_status_command(
+            event_tx,
+            7,
+            3,
+            command.into(),
+            OUTPUT_TEST_TIMEOUT,
+            Vec::new(),
+            None,
+        );
+        tokio::time::timeout(OUTPUT_TEST_WAIT, event_rx.recv())
+            .await
+            .expect("the status command sent no event, even past its own timeout")
+            .expect("status command event channel closed")
+    }
 
     #[cfg(unix)]
     const MULTILINE_COMMAND: &str = "printf 'old\\nfinal\\n'";
@@ -561,21 +577,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_command_reports_its_sanitized_last_line() {
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(1);
-        spawn_status_command(
-            event_tx,
-            7,
-            3,
-            MULTILINE_COMMAND.into(),
-            OUTPUT_TEST_TIMEOUT,
-            Vec::new(),
-            None,
-        );
-
-        let event = tokio::time::timeout(OUTPUT_TEST_WAIT, event_rx.recv())
-            .await
-            .expect("the status command sent no event, even past its own timeout")
-            .expect("status command event channel closed");
+        let event = status_command_event(MULTILINE_COMMAND).await;
         assert!(
             matches!(
                 event,
@@ -625,21 +627,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn status_command_drains_large_output_and_keeps_the_last_line() {
-        let (event_tx, mut event_rx) = tokio::sync::mpsc::channel(1);
-        spawn_status_command(
-            event_tx,
-            7,
-            3,
-            OVER_CAP_COMMAND.into(),
-            OUTPUT_TEST_TIMEOUT,
-            Vec::new(),
-            None,
-        );
-
-        let event = tokio::time::timeout(OUTPUT_TEST_WAIT, event_rx.recv())
-            .await
-            .expect("the status command sent no event, even past its own timeout")
-            .expect("status command event channel closed");
+        let event = status_command_event(OVER_CAP_COMMAND).await;
         assert!(
             matches!(
                 event,

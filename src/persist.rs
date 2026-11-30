@@ -2,7 +2,8 @@
 //!
 //! Stored as `session.json` in the session's data dir: the app config dir
 //! (`~/.config/keitora-herdr`, `%APPDATA%\keitora-herdr` on Windows, `keitora-herdr-dev`
-//! for debug builds), or `sessions/<name>/` under it for a named session.
+//! for debug builds; `$XDG_CONFIG_HOME/keitora-herdr` when that is set), or
+//! `sessions/<name>/` under it for a named session.
 //! Optional pane screen history is stored separately at `session-history.json`.
 //! Installed plugins are persisted separately at `plugins.json`.
 
