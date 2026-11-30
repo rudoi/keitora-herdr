@@ -531,6 +531,14 @@ mod tests {
         )
     }
 
+    /// The timeout for a status command whose output, not its timing, is under test:
+    /// starting a shell on a loaded machine can take seconds, and the clock starts
+    /// before the task is spawned.
+    const OUTPUT_TEST_TIMEOUT: Duration = Duration::from_secs(60);
+    /// How long such a test waits for the command's event: past its own timeout, so a
+    /// timed-out command still reports (as an error the assert prints).
+    const OUTPUT_TEST_WAIT: Duration = Duration::from_secs(65);
+
     #[cfg(unix)]
     const MULTILINE_COMMAND: &str = "printf 'old\\nfinal\\n'";
     #[cfg(windows)]
@@ -559,23 +567,26 @@ mod tests {
             7,
             3,
             MULTILINE_COMMAND.into(),
-            Duration::from_secs(2),
+            OUTPUT_TEST_TIMEOUT,
             Vec::new(),
             None,
         );
 
-        let event = tokio::time::timeout(Duration::from_secs(3), event_rx.recv())
+        let event = tokio::time::timeout(OUTPUT_TEST_WAIT, event_rx.recv())
             .await
-            .expect("status command timed out")
+            .expect("the status command sent no event, even past its own timeout")
             .expect("status command event channel closed");
-        assert!(matches!(
-            event,
-            AppEvent::TabBarCommandFinished {
-                generation: 7,
-                segment_index: 3,
-                result: Ok(Some(ref output)),
-            } if output == "final"
-        ));
+        assert!(
+            matches!(
+                event,
+                AppEvent::TabBarCommandFinished {
+                    generation: 7,
+                    segment_index: 3,
+                    result: Ok(Some(ref output)),
+                } if output == "final"
+            ),
+            "expected the command's last line, got {event:?}"
+        );
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -620,22 +631,25 @@ mod tests {
             7,
             3,
             OVER_CAP_COMMAND.into(),
-            Duration::from_secs(2),
+            OUTPUT_TEST_TIMEOUT,
             Vec::new(),
             None,
         );
 
-        let event = tokio::time::timeout(Duration::from_secs(3), event_rx.recv())
+        let event = tokio::time::timeout(OUTPUT_TEST_WAIT, event_rx.recv())
             .await
-            .expect("status command timed out")
+            .expect("the status command sent no event, even past its own timeout")
             .expect("status command event channel closed");
-        assert!(matches!(
-            event,
-            AppEvent::TabBarCommandFinished {
-                result: Ok(Some(ref output)),
-                ..
-            } if output == "READY"
-        ));
+        assert!(
+            matches!(
+                event,
+                AppEvent::TabBarCommandFinished {
+                    result: Ok(Some(ref output)),
+                    ..
+                } if output == "READY"
+            ),
+            "expected the command's last line, got {event:?}"
+        );
     }
 
     #[test]

@@ -7044,8 +7044,10 @@ fn client_config_reload_request_refreshes_attached_clients() {
 #[test]
 fn terminal_bell_targets_foreground_client_only() {
     let mut server = test_headless_server();
-    let (background_tx, background_control_rx, _background_rx) = test_client_writer();
-    let (foreground_tx, foreground_control_rx, _foreground_rx) = test_client_writer();
+    // Writers with no writer thread: a bell is queued before the handler returns, so
+    // what each client got is read exactly, with no waiting.
+    let background = queued_test_writer();
+    let foreground = queued_test_writer();
 
     server.clients.insert(
         1,
@@ -7054,7 +7056,7 @@ fn terminal_bell_targets_foreground_client_only() {
             crate::kitty_graphics::HostCellSize::default(),
             1,
             RenderEncoding::SemanticFrame,
-            Some(background_tx),
+            Some(background.clone()),
         ),
     );
     server.clients.insert(
@@ -7064,7 +7066,7 @@ fn terminal_bell_targets_foreground_client_only() {
             crate::kitty_graphics::HostCellSize::default(),
             2,
             RenderEncoding::SemanticFrame,
-            Some(foreground_tx),
+            Some(foreground.clone()),
         ),
     );
     server.foreground_client_id = Some(2);
@@ -7075,18 +7077,16 @@ fn terminal_bell_targets_foreground_client_only() {
     });
 
     assert!(!changed);
-    match read_server_message(
-        foreground_control_rx
-            .recv_timeout(Duration::from_millis(100))
-            .expect("foreground terminal bell message"),
-    ) {
-        ServerMessage::TerminalBell { count } => assert_eq!(count, 3),
-        other => panic!("expected terminal bell message, got {other:?}"),
-    }
-    assert!(
-        background_control_rx
-            .recv_timeout(Duration::from_millis(50))
-            .is_err(),
+    assert_eq!(
+        decode_test_writes(&foreground),
+        vec![StreamTestWrite::Control(ServerMessage::TerminalBell {
+            count: 3
+        })],
+        "the foreground client gets exactly one bell"
+    );
+    assert_eq!(
+        decode_test_writes(&background),
+        Vec::new(),
         "background client should not receive terminal bells"
     );
 
@@ -7095,12 +7095,12 @@ fn terminal_bell_targets_foreground_client_only() {
         pane_id: crate::layout::PaneId::from_raw(1),
         count: 1,
     });
-    assert!(
-        foreground_control_rx
-            .recv_timeout(Duration::from_millis(50))
-            .is_err(),
+    assert_eq!(
+        decode_test_writes(&foreground),
+        Vec::new(),
         "bells without a foreground client must not be retained"
     );
+    assert_eq!(decode_test_writes(&background), Vec::new());
 }
 
 #[test]
@@ -7596,7 +7596,9 @@ fn notification_show_api_forwards_one_semantic_client_notification() {
 #[test]
 fn notification_show_api_preserves_colon_in_forwarded_title() {
     let mut server = test_headless_server();
-    let (client_tx, client_control_rx, _client_rx) = test_client_writer();
+    // The request is handled synchronously: its response and the client's notification
+    // are both queued before the handler returns, so neither is waited for.
+    let client = queued_test_writer();
 
     server.clients.insert(
         1,
@@ -7605,7 +7607,7 @@ fn notification_show_api_preserves_colon_in_forwarded_title() {
             crate::kitty_graphics::HostCellSize::default(),
             1,
             RenderEncoding::SemanticFrame,
-            Some(client_tx),
+            Some(client.clone()),
         ),
     );
     server.foreground_client_id = Some(1);
@@ -7628,8 +7630,8 @@ fn notification_show_api_preserves_colon_in_forwarded_title() {
 
     assert!(changed);
     let response = response_rx
-        .recv_timeout(Duration::from_millis(100))
-        .unwrap();
+        .try_recv()
+        .expect("the response is sent before the handler returns");
     let parsed: api::schema::SuccessResponse = serde_json::from_str(&response).unwrap();
     assert_eq!(
         parsed.result,
@@ -7638,16 +7640,12 @@ fn notification_show_api_preserves_colon_in_forwarded_title() {
             reason: api::schema::NotificationShowReason::Shown,
         }
     );
-    match read_server_message(
-        client_control_rx
-            .recv_timeout(Duration::from_millis(100))
-            .expect("semantic api notification"),
-    ) {
-        ServerMessage::SemanticNotification(notification) => {
+    match decode_test_writes(&client).as_slice() {
+        [StreamTestWrite::Control(ServerMessage::SemanticNotification(notification))] => {
             assert_eq!(notification.title, "build: failed");
             assert_eq!(notification.body.as_deref(), Some("api workspace"));
         }
-        other => panic!("expected semantic api notification, got {other:?}"),
+        other => panic!("expected one semantic api notification, got {other:?}"),
     }
 }
 
@@ -8362,8 +8360,30 @@ struct StreamTestClient {
     input: crate::server::client_transport::StreamInputSlot,
 }
 
+/// A client writer with no writer thread, for a test that reads what it queued with
+/// `decode_test_writes` (keep a clone: clones share the queue).
+fn queued_test_writer() -> ClientWriter {
+    ClientWriter::test_queued(crate::server::client_transport::STREAM_LANE_MAX_BYTES)
+}
+
+/// Everything `writer` has queued since last asked, in the order its writer thread
+/// would write it, decoded. Nothing is waited for.
+fn decode_test_writes(writer: &ClientWriter) -> Vec<StreamTestWrite> {
+    use crate::server::client_transport::TestWrite;
+    writer
+        .test_pop_writes()
+        .into_iter()
+        .map(|write| match write {
+            TestWrite::Control(bytes) => StreamTestWrite::Control(read_server_message(bytes)),
+            TestWrite::Render(_) => StreamTestWrite::Render,
+            TestWrite::Stream(bytes) => StreamTestWrite::Stream(read_server_message(bytes)),
+            TestWrite::StreamResyncNeeded => StreamTestWrite::ResyncNeeded,
+        })
+        .collect()
+}
+
 /// One decoded write of a stream test client.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 enum StreamTestWrite {
     Control(ServerMessage),
     Render,
@@ -8374,17 +8394,7 @@ enum StreamTestWrite {
 
 impl StreamTestClient {
     fn writes(&self) -> Vec<StreamTestWrite> {
-        use crate::server::client_transport::TestWrite;
-        self.writer
-            .test_pop_writes()
-            .into_iter()
-            .map(|write| match write {
-                TestWrite::Control(bytes) => StreamTestWrite::Control(read_server_message(bytes)),
-                TestWrite::Render(_) => StreamTestWrite::Render,
-                TestWrite::Stream(bytes) => StreamTestWrite::Stream(read_server_message(bytes)),
-                TestWrite::StreamResyncNeeded => StreamTestWrite::ResyncNeeded,
-            })
-            .collect()
+        decode_test_writes(&self.writer)
     }
 
     /// The control messages written now; other writes are discarded.
