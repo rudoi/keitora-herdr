@@ -1157,11 +1157,10 @@ mod tests {
     use std::io::{BufRead, BufReader, Read};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
-    use std::sync::Mutex;
     use tokio::sync::mpsc;
 
     // The one lock every test that changes the process environment takes.
-    fn env_lock() -> &'static Mutex<()> {
+    fn env_lock() -> &'static crate::config::TestEnvLock {
         crate::config::test_config_env_lock()
     }
 

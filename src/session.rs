@@ -506,9 +506,8 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use interprocess::local_socket::traits::Listener as _;
-    use std::sync::Mutex;
 
-    fn env_lock() -> &'static Mutex<()> {
+    fn env_lock() -> &'static crate::config::TestEnvLock {
         crate::config::test_config_env_lock()
     }
 

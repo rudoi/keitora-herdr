@@ -1061,7 +1061,6 @@ mod tests {
     use crate::detect::{Agent, AgentState};
     use crate::workspace::Workspace;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    use std::sync::Mutex;
 
     fn test_app() -> App {
         let (_api_tx, api_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1084,7 +1083,7 @@ mod tests {
         std::env::temp_dir().join(format!("herdr-{name}-{}-{stamp}", std::process::id()))
     }
 
-    fn config_env_lock() -> &'static Mutex<()> {
+    fn config_env_lock() -> &'static crate::config::TestEnvLock {
         crate::config::test_config_env_lock()
     }
 

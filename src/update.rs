@@ -2517,7 +2517,6 @@ fn platform_target() -> (&'static str, &'static str) {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixListener;
-    use std::sync::Mutex;
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -2622,7 +2621,7 @@ mod tests {
     }
 
     // The one lock every test that changes the process environment takes.
-    fn env_lock() -> &'static Mutex<()> {
+    fn env_lock() -> &'static crate::config::TestEnvLock {
         crate::config::test_config_env_lock()
     }
 
@@ -3023,7 +3022,7 @@ mod tests {
 
     #[test]
     fn auto_update_does_no_work_and_sends_nothing() {
-        let _guard = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = env_lock().lock().unwrap();
         // The fake-version path is the only update path that needs no network; if
         // auto_update ran at all it would publish an UpdateReady event.
         std::env::set_var(FAKE_UPDATE_VERSION_ENV, "9.9.9");
