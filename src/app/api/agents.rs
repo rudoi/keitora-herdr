@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): agent prompt can require an idle agent, and refuse multi-line text while bracketed paste is off.
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -30,6 +31,12 @@ fn append_codex_paste_boundary(runtime: &crate::terminal::TerminalRuntime, text:
     if let Some(key) = keys.into_iter().find(|bytes| !bytes.is_empty()) {
         text.extend_from_slice(&key);
     }
+}
+
+/// Whether `agent`'s prompt gets a paste boundary that keeps a burst of lines together where
+/// bracketed paste isn't surfaced: Codex on Windows.
+fn boundary_keeps_burst(agent: crate::detect::Agent) -> bool {
+    cfg!(windows) && agent == crate::detect::Agent::Codex
 }
 
 impl App {
@@ -175,6 +182,13 @@ impl App {
                 ),
             ));
         }
+        if params.require_idle && terminal.state != crate::detect::AgentState::Idle {
+            return Err(encode_error(
+                id,
+                "agent_not_idle",
+                format!("agent {} is not idle", params.target),
+            ));
+        }
         let Some(expected_agent) = terminal.effective_known_agent() else {
             return Err(agent_not_ready(id, &params.target));
         };
@@ -190,6 +204,20 @@ impl App {
                 "agent_not_ready",
                 format!(
                     "agent {} is no longer the pane foreground process",
+                    params.target
+                ),
+            ));
+        }
+        if params.multiline_needs_bracketed_paste
+            && params.text.contains('\n')
+            && !runtime.bracketed_paste_enabled()
+            && !boundary_keeps_burst(expected_agent)
+        {
+            return Err(encode_error(
+                id,
+                "bracketed_paste_off",
+                format!(
+                    "agent {} has not enabled bracketed paste, so a prompt of more than one line would be submitted line by line",
                     params.target
                 ),
             ));
@@ -500,6 +528,83 @@ mod tests {
             .expect("agent prompt responds after submission")
     }
 
+    /// A pane with an unnamed agent of `kind` in `state`, its runtime's input channel, the
+    /// pane, and its public pane id.
+    fn app_with_detected(
+        kind: Agent,
+        state: AgentState,
+    ) -> (
+        App,
+        tokio::sync::mpsc::Receiver<Bytes>,
+        crate::layout::PaneId,
+        String,
+    ) {
+        let mut app = app_with_agent();
+        let pane_id = app.state.workspaces[0].tabs[0].root_pane;
+        let terminal_id = app.state.workspaces[0].tabs[0].panes[&pane_id]
+            .attached_terminal_id
+            .clone();
+        let terminal = app.state.terminals.get_mut(&terminal_id).unwrap();
+        terminal.set_detected_state(Some(kind), state);
+        let (runtime, rx) = crate::terminal::TerminalRuntime::test_with_channel(80, 24);
+        app.state.insert_test_runtime(pane_id, runtime);
+        let public = app.public_pane_id(0, pane_id).unwrap();
+        (app, rx, pane_id, public)
+    }
+
+    fn error_code(response: &str) -> String {
+        let error: crate::api::schema::ErrorResponse = serde_json::from_str(response).unwrap();
+        error.error.code
+    }
+
+    #[tokio::test]
+    async fn require_idle_refuses_a_working_agent_before_any_input() {
+        let (mut app, mut rx, _pane_id, pane) =
+            app_with_detected(Agent::Claude, AgentState::Working);
+        let response = run_deferred_agent_prompt(
+            &mut app,
+            "req",
+            AgentPromptParams {
+                target: pane,
+                text: "go".into(),
+                require_idle: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(error_code(&response), "agent_not_idle");
+        assert!(rx.try_recv().is_err(), "nothing was sent");
+    }
+
+    #[tokio::test]
+    async fn a_multiline_prompt_needs_bracketed_paste_when_asked() {
+        let (mut app, mut rx, pane_id, pane) = app_with_detected(Agent::Claude, AgentState::Idle);
+        let params = || AgentPromptParams {
+            target: pane.clone(),
+            text: "one\ntwo".into(),
+            multiline_needs_bracketed_paste: true,
+            require_idle: true,
+            ..Default::default()
+        };
+        let refused = run_deferred_agent_prompt(&mut app, "req", params());
+        assert_eq!(error_code(&refused), "bracketed_paste_off");
+        assert!(rx.try_recv().is_err(), "nothing was sent");
+
+        app.lookup_runtime_sender(0, pane_id)
+            .unwrap()
+            .test_process_pty_bytes(b"\x1b[?2004h");
+        let sent = run_deferred_agent_prompt(&mut app, "req2", params());
+        let success: SuccessResponse = serde_json::from_str(&sent).unwrap();
+        assert!(matches!(
+            success.result,
+            ResponseResult::AgentPrompted { .. }
+        ));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            Bytes::from_static(b"\x1b[200~one\ntwo\x1b[201~")
+        );
+        assert_eq!(rx.try_recv().unwrap(), Bytes::from_static(b"\r"));
+    }
+
     #[cfg(windows)]
     #[tokio::test]
     async fn windows_codex_prompt_flushes_paste_burst_before_enter() {
@@ -521,6 +626,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -621,6 +727,7 @@ mod tests {
                 target: public_pane_id,
                 text: "A != B".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         assert!(response_rx.try_recv().is_err());
@@ -650,6 +757,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         let raw: SuccessResponse = serde_json::from_str(&raw).unwrap();
@@ -665,6 +773,7 @@ mod tests {
                 target: "opencode".into(),
                 text: "wrong target".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         let error: crate::api::schema::ErrorResponse = serde_json::from_str(&rejected).unwrap();
@@ -693,6 +802,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "hello".into(),
                 wait: None,
+                ..Default::default()
             },
         );
 
@@ -727,6 +837,7 @@ mod tests {
                     target: target.into(),
                     text: text.into(),
                     wait: None,
+                    ..Default::default()
                 },
             );
 
@@ -760,6 +871,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "unrelated prompt".into(),
                 wait: None,
+                ..Default::default()
             },
         );
 
@@ -800,6 +912,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         let success: SuccessResponse = serde_json::from_str(&response).unwrap();
@@ -879,6 +992,7 @@ mod tests {
                 target: "reviewer".into(),
                 text: "A != B".into(),
                 wait: None,
+                ..Default::default()
             },
         );
         let error: crate::api::schema::ErrorResponse = serde_json::from_str(&response).unwrap();

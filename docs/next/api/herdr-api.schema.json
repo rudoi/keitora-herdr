@@ -1230,6 +1230,14 @@
       "$defs": {
         "AgentPromptParams": {
           "properties": {
+            "multiline_needs_bracketed_paste": {
+              "description": "Reject a prompt of more than one line with `bracketed_paste_off` while the pane's app\nhasn't enabled bracketed paste (its newlines would be typed as Enter), except for Codex\non Windows, whose paste boundary keeps the burst together.",
+              "type": "boolean"
+            },
+            "require_idle": {
+              "description": "Reject the prompt with `agent_not_idle` unless the agent is idle.",
+              "type": "boolean"
+            },
             "target": {
               "type": "string"
             },

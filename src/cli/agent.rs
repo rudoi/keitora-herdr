@@ -1,4 +1,4 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): command and usage text names keitora-herdr.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): command and usage text names keitora-herdr; agent prompt reads its text from stdin and takes --require-idle and --multiline-needs-bracketed-paste.
 use std::time::{Duration, Instant};
 
 use crate::api::schema::{
@@ -779,17 +779,47 @@ fn agent_rename(args: &[String]) -> std::io::Result<i32> {
     })?)
 }
 
+/// The most bytes `agent prompt --stdin` reads; more is refused, never cut.
+const PROMPT_STDIN_MAX: usize = 512 * 1024;
+
+/// A prompt read from `input`: UTF-8, at most `max` bytes.
+fn read_prompt(input: impl std::io::Read, max: usize) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut bytes = Vec::new();
+    input
+        .take(max as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("could not read the prompt from stdin: {e}"))?;
+    if bytes.len() > max {
+        return Err(format!("the prompt on stdin is over {max} bytes"));
+    }
+    String::from_utf8(bytes).map_err(|_| "the prompt on stdin is not UTF-8".to_string())
+}
+
 fn agent_prompt(args: &[String]) -> std::io::Result<i32> {
     let Some(target) = args.first() else {
         eprintln!(
-            "usage: keitora-herdr agent prompt <target> <text> [--wait] [--until STATUS]... [--timeout MS]"
+            "usage: keitora-herdr agent prompt <target> (<text> | --stdin) [--require-idle] [--multiline-needs-bracketed-paste] [--wait] [--until STATUS]... [--timeout MS]"
         );
         return Ok(2);
     };
-    let Some(text) = args.get(1) else {
-        eprintln!("agent prompt requires text");
-        return Ok(2);
+    let text = match args.get(1).map(String::as_str) {
+        None => {
+            eprintln!("agent prompt requires text");
+            return Ok(2);
+        }
+        // From stdin: no command-line length limit, and no argument is read as an option.
+        Some("--stdin") => match read_prompt(std::io::stdin().lock(), PROMPT_STDIN_MAX) {
+            Ok(text) => text,
+            Err(err) => {
+                eprintln!("{err}");
+                return Ok(2);
+            }
+        },
+        Some(text) => text.to_string(),
     };
+    let mut require_idle = false;
+    let mut multiline_needs_bracketed_paste = false;
     let mut wait = false;
     let mut until = Vec::new();
     let mut timeout_ms = None;
@@ -798,6 +828,14 @@ fn agent_prompt(args: &[String]) -> std::io::Result<i32> {
         match args[index].as_str() {
             "--wait" => {
                 wait = true;
+                index += 1;
+            }
+            "--require-idle" => {
+                require_idle = true;
+                index += 1;
+            }
+            "--multiline-needs-bracketed-paste" => {
+                multiline_needs_bracketed_paste = true;
                 index += 1;
             }
             "--until" => {
@@ -844,12 +882,14 @@ fn agent_prompt(args: &[String]) -> std::io::Result<i32> {
         id: "cli:agent:prompt".into(),
         method: Method::AgentPrompt(AgentPromptParams {
             target: target.clone(),
-            text: text.clone(),
+            text,
             wait: wait.then_some(AgentPromptWaitOptions {
                 until,
                 timeout_ms,
                 submission_deadline: None,
             }),
+            require_idle,
+            multiline_needs_bracketed_paste,
         }),
     })?;
     super::print_response(&response)
@@ -961,4 +1001,22 @@ fn parse_timeout(value: &str) -> Result<u64, i32> {
         eprintln!("{err}");
         2
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_prompt_read_from_stdin_is_capped_and_utf8() {
+        assert_eq!(
+            super::read_prompt(&b"line one\nline two"[..], 64).unwrap(),
+            "line one\nline two"
+        );
+        assert_eq!(super::read_prompt(&[b'a'; 8][..], 8).unwrap(), "aaaaaaaa");
+        assert!(super::read_prompt(&[b'a'; 9][..], 8)
+            .unwrap_err()
+            .contains("over 8 bytes"));
+        assert!(super::read_prompt(&[0xff, 0xfe][..], 8)
+            .unwrap_err()
+            .contains("not UTF-8"));
+    }
 }

@@ -1,4 +1,4 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): tests share one environment lock and put back the variables they change.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): tests share one environment lock and put back the variables they change; agent prompt fixtures take the new optional checks' defaults.
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1126,6 +1126,7 @@ fn caller_timeout_dispatch_uses_timeout_error() {
                 target: "reviewer".into(),
                 text: "review this".into(),
                 wait: None,
+                ..Default::default()
             }),
         },
         &tx,

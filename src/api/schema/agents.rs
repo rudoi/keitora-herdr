@@ -1,3 +1,4 @@
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): agent prompt takes two optional checks, require_idle and multiline_needs_bracketed_paste.
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -175,12 +176,20 @@ pub struct AgentStartParams {
     pub timeout_ms: Option<u64>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
 pub struct AgentPromptParams {
     pub target: String,
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<AgentPromptWaitOptions>,
+    /// Reject the prompt with `agent_not_idle` unless the agent is idle.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub require_idle: bool,
+    /// Reject a prompt of more than one line with `bracketed_paste_off` while the pane's app
+    /// hasn't enabled bracketed paste (its newlines would be typed as Enter), except for Codex
+    /// on Windows, whose paste boundary keeps the burst together.
+    #[serde(default, skip_serializing_if = "super::is_false")]
+    pub multiline_needs_bracketed_paste: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]

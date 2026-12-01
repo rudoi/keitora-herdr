@@ -1,4 +1,4 @@
-// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): command and usage text names keitora-herdr.
+// Modified by Keitora (keitora-herdr, a fork of herdr v0.9.5): command and usage text names keitora-herdr; agent prompt reads its text from stdin and takes --require-idle and --multiline-needs-bracketed-paste.
 use std::io::Write;
 
 use clap::{Arg, ArgAction, ArgGroup, Command, ValueHint};
@@ -346,9 +346,22 @@ fn agent_command() -> Command {
         .subcommand(
             Command::new("prompt")
                 .about("Submit a prompt to an agent")
-                .override_usage("keitora-herdr agent prompt <TARGET> <TEXT> [OPTIONS]")
+                .override_usage("keitora-herdr agent prompt <TARGET> (<TEXT> | --stdin) [OPTIONS]")
                 .arg(required("target", "TARGET"))
-                .arg(required("text", "TEXT"))
+                .arg(
+                    Arg::new("text")
+                        .value_name("TEXT")
+                        .required_unless_present("stdin"),
+                )
+                .arg(
+                    flag("stdin")
+                        .conflicts_with("text")
+                        .help("Read the prompt from stdin (UTF-8, at most 512 KiB) in place of TEXT"),
+                )
+                .arg(flag("require-idle").help("Reject the prompt unless the agent is idle"))
+                .arg(flag("multiline-needs-bracketed-paste").help(
+                    "Reject a prompt of more than one line while the agent hasn't enabled bracketed paste (Codex on Windows aside)",
+                ))
                 .arg(
                     flag("wait")
                         .help("Wait for the first matching state observed after submission"),
